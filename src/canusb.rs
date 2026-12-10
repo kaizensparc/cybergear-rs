@@ -1,5 +1,5 @@
-use serial::unix::TTYPort;
 use serial::SerialPort;
+use serial::unix::TTYPort;
 use std::io::{Read, Write};
 use std::time::Duration;
 

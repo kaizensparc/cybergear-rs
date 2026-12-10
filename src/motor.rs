@@ -87,7 +87,7 @@ impl CybergearMotor {
             | Message::SetCANID(_)
             | Message::WriteSingleParam(_)
             | Message::MotionControl(_)
-            | Message::ErrorReport => eprintln!("Unsupported message"),
+            | Message::ErrorReport { .. } => eprintln!("Unsupported message"),
         };
     }
 }

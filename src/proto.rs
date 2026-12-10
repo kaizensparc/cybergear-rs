@@ -2,19 +2,48 @@ use std::convert::{From, TryFrom};
 use std::f32::consts::PI as PIf32;
 use thiserror::Error;
 
-#[derive(Error, Debug)]
+/// Errors raised while decoding a CAN frame into a CyberGear [`Frame`].
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtoError {
-    #[error("Parse error")]
-    ParseError,
+    #[error("unknown communication type {0}")]
+    UnknownCommunicationType(u8),
+    #[error("unknown parameter index {0:#06x}")]
+    UnknownParameter(u16),
+    #[error("invalid run mode {0}")]
+    InvalidRunMode(u8),
 }
 
-#[derive(Debug)]
+/// Mask of the valid bits of an extended (29-bit) CAN identifier.
+pub const EXTENDED_ID_MASK: u32 = 0x1FFF_FFFF;
+
+/// A raw extended CAN frame.
+///
+/// `ext_id` is the 29-bit identifier stored little-endian:
+/// byte 0 = bits 0-7 (target id), bytes 1-2 = bits 8-23 (data area),
+/// byte 3 = bits 24-28 (communication type).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CanFrame {
     pub ext_id: [u8; 4],
     pub data: [u8; 8],
 }
 
-#[derive(Debug)]
+impl CanFrame {
+    /// The 29-bit extended CAN identifier of this frame.
+    pub fn id(&self) -> u32 {
+        u32::from_le_bytes(self.ext_id) & EXTENDED_ID_MASK
+    }
+
+    /// Build a frame from a 29-bit extended identifier (upper bits are masked off).
+    pub fn from_id(id: u32, data: [u8; 8]) -> Self {
+        Self {
+            ext_id: (id & EXTENDED_ID_MASK).to_le_bytes(),
+            data,
+        }
+    }
+}
+
+/// A decoded CyberGear frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     pub src_id: u8,
     pub dst_id: u8,
@@ -29,19 +58,24 @@ impl From<Frame> for CanFrame {
             0,
             frame.message.communication_type(),
         ];
-        // Some frames use extended ID to send additionnal information...
+        // Some frames use the extended ID to carry additional information.
         match frame.message {
+            // Bits 8-23 hold the torque setpoint (no source id).
             Message::MotionControl(ref mc) => {
                 let ext_id_data = mc.to_ext_id_data();
                 ext_id[1] = ext_id_data[0];
                 ext_id[2] = ext_id_data[1];
             }
+            // Bits 8-15 hold the motor id, bits 16-23 fault flags and mode.
             Message::MotorFeedback(ref mf) => {
-                let ext_id_data = mf.to_ext_id_data();
-                ext_id[1] = ext_id_data[0];
-                ext_id[2] = ext_id_data[1];
+                ext_id[2] = mf.to_ext_id_data()[0];
             }
             Message::SetCANID(new_can_id) => ext_id[2] = new_can_id,
+            // Fault reports put the motor (source) id in bits 0-7.
+            Message::ErrorReport { .. } => {
+                ext_id[0] = frame.src_id;
+                ext_id[1] = frame.dst_id;
+            }
             _ => {}
         }
 
@@ -106,14 +140,27 @@ impl TryFrom<CanFrame> for Frame {
                 // Why did they invert src and dst???
                 dst_id: frame.ext_id[1],
                 src_id: frame.ext_id[0],
-                message: Message::ErrorReport,
+                message: Message::ErrorReport {
+                    fault: u32::from_le_bytes([
+                        frame.data[0],
+                        frame.data[1],
+                        frame.data[2],
+                        frame.data[3],
+                    ]),
+                    warning: u32::from_le_bytes([
+                        frame.data[4],
+                        frame.data[5],
+                        frame.data[6],
+                        frame.data[7],
+                    ]),
+                },
             }),
-            _ => Err(ProtoError::ParseError),
+            t => Err(ProtoError::UnknownCommunicationType(t)),
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Message {
     DeviceID([u8; 8]),
     MotionControl(MotionControl),
@@ -124,7 +171,11 @@ pub enum Message {
     SetCANID(u8),
     ReadSingleParam(Parameter),
     WriteSingleParam(Parameter),
-    ErrorReport,
+    /// Fault feedback (communication type 21): raw fault and warning bitfields.
+    ErrorReport {
+        fault: u32,
+        warning: u32,
+    },
 }
 
 impl Message {
@@ -139,7 +190,7 @@ impl Message {
             Message::SetCANID(_) => 7,
             Message::ReadSingleParam(_) => 17,
             Message::WriteSingleParam(_) => 18,
-            Message::ErrorReport => 21,
+            Message::ErrorReport { .. } => 21,
         }
     }
 
@@ -154,13 +205,17 @@ impl Message {
             Message::SetCANID(_) => [1, 0, 0, 0, 0, 0, 0, 0],
             Message::ReadSingleParam(rsp) => rsp.to_can_data(),
             Message::WriteSingleParam(wsp) => wsp.to_can_data(),
-            Message::ErrorReport => [0; 8],
+            Message::ErrorReport { fault, warning } => {
+                let f = fault.to_le_bytes();
+                let w = warning.to_le_bytes();
+                [f[0], f[1], f[2], f[3], w[0], w[1], w[2], w[3]]
+            }
         }
     }
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RunMode {
     OperationControl = 0,
     Position = 1,
@@ -177,12 +232,12 @@ impl TryFrom<u8> for RunMode {
             1 => Ok(Self::Position),
             2 => Ok(Self::Speed),
             3 => Ok(Self::Current),
-            _ => Err(ProtoError::ParseError),
+            v => Err(ProtoError::InvalidRunMode(v)),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Parameter {
     RunMode(RunMode),
     IqRef(f32),
@@ -207,7 +262,7 @@ pub enum Parameter {
 fn make_payload_i16(param_code: u16, param_value: &i16) -> [u8; 8] {
     let code = param_code.to_le_bytes();
     let value = param_value.to_le_bytes();
-    [code[0], code[1], 0x00, 0x00, 0x00, 0x00, value[0], value[1]]
+    [code[0], code[1], 0x00, 0x00, value[0], value[1], 0x00, 0x00]
 }
 
 fn make_payload_f32(param_code: u16, param_value: &f32) -> [u8; 8] {
@@ -225,7 +280,7 @@ impl TryFrom<CanFrame> for Parameter {
         let index = u16::from_le_bytes([frame.data[0], frame.data[1]]);
         let float_param =
             f32::from_le_bytes([frame.data[4], frame.data[5], frame.data[6], frame.data[7]]);
-        let i16_param = i16::from_be_bytes([frame.data[4], frame.data[5]]);
+        let i16_param = i16::from_le_bytes([frame.data[4], frame.data[5]]);
 
         match index {
             0x7005 => Ok(Self::RunMode(frame.data[4].try_into()?)),
@@ -246,12 +301,18 @@ impl TryFrom<CanFrame> for Parameter {
             0x701E => Ok(Self::LocKp(float_param)),
             0x701F => Ok(Self::SpdKp(float_param)),
             0x7020 => Ok(Self::SpdKi(float_param)),
-            _ => Err(ProtoError::ParseError),
+            i => Err(ProtoError::UnknownParameter(i)),
         }
     }
 }
 
 impl Parameter {
+    /// The parameter index (see spec 4.1.12).
+    pub fn index(&self) -> u16 {
+        let data = self.to_can_data();
+        u16::from_le_bytes([data[0], data[1]])
+    }
+
     pub fn to_can_data(&self) -> [u8; 8] {
         match self {
             Self::RunMode(runmode) => [0x05, 0x70, 0x00, 0x00, (*runmode) as u8, 0x00, 0x00, 0x00],
@@ -276,7 +337,7 @@ impl Parameter {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionControl {
     /// Torque control, within -12N.m and +12N.m, clamped
     pub torque: f32,
@@ -298,6 +359,7 @@ fn float_to_u16(value: f32, min: f32, max: f32) -> u16 {
     ((value.clamp(min, max) - min) * (u16::MAX as f32 / (max - min))) as u16
 }
 
+#[cfg(test)]
 #[test]
 fn test_float_u16() {
     assert!(float_to_u16(-10f32, -10f32, 10f32) == 0);
@@ -314,7 +376,8 @@ fn test_float_u16() {
 
 impl From<CanFrame> for MotionControl {
     fn from(frame: CanFrame) -> Self {
-        let torque = u16::from_be_bytes([frame.ext_id[1], frame.ext_id[2]]);
+        // Bits 8-23 of the identifier: little-endian across ext_id[1..3].
+        let torque = u16::from_le_bytes([frame.ext_id[1], frame.ext_id[2]]);
         let angle = u16::from_be_bytes([frame.data[0], frame.data[1]]);
         let velocity = u16::from_be_bytes([frame.data[2], frame.data[3]]);
         let kp = u16::from_be_bytes([frame.data[4], frame.data[5]]);
@@ -337,8 +400,9 @@ impl From<CanFrame> for MotionControl {
 }
 
 impl MotionControl {
+    /// Torque setpoint as stored in bits 8-23 of the identifier (little-endian).
     pub fn to_ext_id_data(&self) -> [u8; 2] {
-        float_to_u16(self.torque, -12f32, 12f32).to_be_bytes()
+        float_to_u16(self.torque, -12f32, 12f32).to_le_bytes()
     }
 
     pub fn to_can_data(&self) -> [u8; 8] {
@@ -360,7 +424,7 @@ impl MotionControl {
     }
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ModeStatus {
     Reset = 0,
@@ -368,7 +432,7 @@ pub enum ModeStatus {
     Run = 2,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct MotorFeedback {
     pub fault: bool,
     pub not_calibrated: bool,
@@ -404,16 +468,16 @@ impl std::convert::From<CanFrame> for MotorFeedback {
         );
         Self {
             fault: flt_byte & 0x3F != 0,
-            not_calibrated: (flt_byte & (1 << 5)) == 1,
-            hall_encoding_failure: (flt_byte & (1 << 4)) == 1,
-            magnetic_encoding_failure: (flt_byte & (1 << 3)) == 1,
-            over_temperature: (flt_byte & (1 << 2)) == 1,
-            over_current: (flt_byte & (1 << 1)) == 1,
-            undervoltage_fault: (flt_byte & (1 << 0)) == 1,
-            mode: match (flt_byte & (0xC0)) >> 6 {
+            not_calibrated: flt_byte & (1 << 5) != 0,
+            hall_encoding_failure: flt_byte & (1 << 4) != 0,
+            magnetic_encoding_failure: flt_byte & (1 << 3) != 0,
+            over_temperature: flt_byte & (1 << 2) != 0,
+            over_current: flt_byte & (1 << 1) != 0,
+            undervoltage_fault: flt_byte & 1 != 0,
+            mode: match (flt_byte & 0xC0) >> 6 {
                 2 => ModeStatus::Run,
                 1 => ModeStatus::Calibration,
-                0 | _ => ModeStatus::Reset,
+                _ => ModeStatus::Reset,
             },
             current_angle: angle,
             current_angular_velocity: velocity,
@@ -424,23 +488,22 @@ impl std::convert::From<CanFrame> for MotorFeedback {
 }
 
 impl MotorFeedback {
+    /// Bits 16-23 of the identifier: fault flags (bits 0-5) and mode (bits 6-7),
+    /// followed by a padding byte. `fault` is derived from the individual flags.
     pub fn to_ext_id_data(&self) -> [u8; 2] {
-        let flt_byte = 0
-            | if self.undervoltage_fault { 1 } else { 0 }
-            | if self.over_current { 1 << 1 } else { 0 }
-            | if self.over_temperature { 1 << 2 } else { 0 }
-            | if self.magnetic_encoding_failure {
-                1 << 3
-            } else {
-                0
-            }
-            | if self.hall_encoding_failure {
-                1 << 4
-            } else {
-                0
-            }
-            | if self.not_calibrated { 1 << 5 } else { 0 }
-            | if self.fault { 1 << 6 } else { 0 };
+        let flags = [
+            self.undervoltage_fault,
+            self.over_current,
+            self.over_temperature,
+            self.magnetic_encoding_failure,
+            self.hall_encoding_failure,
+            self.not_calibrated,
+        ];
+        let flt_byte = flags
+            .iter()
+            .enumerate()
+            .fold(0u8, |acc, (bit, set)| acc | (u8::from(*set) << bit))
+            | ((self.mode as u8) << 6);
 
         [flt_byte, 0]
     }
@@ -449,7 +512,7 @@ impl MotorFeedback {
         let angle = float_to_u16(self.current_angle, -4f32 * PIf32, 4f32 * PIf32).to_be_bytes();
         let velocity = float_to_u16(self.current_angular_velocity, -30f32, 30f32).to_be_bytes();
         let torque = float_to_u16(self.current_torque, -12f32, 12f32).to_be_bytes();
-        let temperature = ((self.current_temperature / 10f32) as u16).to_be_bytes();
+        let temperature = ((self.current_temperature * 10f32).round() as u16).to_be_bytes();
 
         [
             angle[0],
@@ -461,5 +524,494 @@ impl MotorFeedback {
             temperature[0],
             temperature[1],
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOST: u8 = 0x01;
+    const MOTOR: u8 = 0x7F;
+
+    fn approx(a: f32, b: f32, tol: f32) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    fn roundtrip(frame: Frame) -> Frame {
+        let can: CanFrame = frame.into();
+        // Go through the raw 29-bit identifier like a real transport does.
+        let can = CanFrame::from_id(can.id(), can.data);
+        can.try_into().expect("frame should decode")
+    }
+
+    // --- 29-bit identifier mapping -------------------------------------
+
+    #[test]
+    fn id_is_little_endian_interpretation_of_ext_id() {
+        let frame = CanFrame {
+            ext_id: [0x7F, 0x01, 0x00, 0x03],
+            data: [0; 8],
+        };
+        assert_eq!(frame.id(), 0x0300_017F);
+    }
+
+    #[test]
+    fn from_id_splits_identifier_into_ext_id_bytes() {
+        let frame = CanFrame::from_id(0x12_3456_78 & 0x1FFF_FFFF, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(frame.ext_id, [0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(frame.data, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn from_id_masks_to_29_bits() {
+        let frame = CanFrame::from_id(0xFFFF_FFFF, [0; 8]);
+        assert_eq!(frame.id(), 0x1FFF_FFFF);
+        assert_eq!(frame.ext_id[3], 0x1F);
+    }
+
+    #[test]
+    fn enable_id_matches_spec_layout() {
+        // Spec 4.1.4: bits 28-24 = 3, bits 15-8 = host CAN id, bits 7-0 = motor CAN id
+        let can: CanFrame = Frame {
+            src_id: HOST,
+            dst_id: MOTOR,
+            message: Message::EnableDevice,
+        }
+        .into();
+        assert_eq!(can.id(), (3 << 24) | ((HOST as u32) << 8) | MOTOR as u32);
+        assert_eq!(can.data, [0; 8]);
+    }
+
+    #[test]
+    fn set_can_id_puts_new_id_in_bits_16_to_23() {
+        let can: CanFrame = Frame {
+            src_id: HOST,
+            dst_id: MOTOR,
+            message: Message::SetCANID(0x42),
+        }
+        .into();
+        assert_eq!(
+            can.id(),
+            (7 << 24) | (0x42 << 16) | ((HOST as u32) << 8) | MOTOR as u32
+        );
+    }
+
+    #[test]
+    fn motion_control_torque_occupies_bits_8_to_23() {
+        // Spec 4.1.2: bits 23-8 = torque as u16 over -12..12 Nm
+        let can: CanFrame = Frame {
+            src_id: HOST,
+            dst_id: MOTOR,
+            message: Message::MotionControl(MotionControl {
+                torque: 12.0,
+                angle: 0.0,
+                velocity: 0.0,
+                kp: 0.0,
+                kd: 0.0,
+            }),
+        }
+        .into();
+        assert_eq!(can.id(), (1 << 24) | (0xFFFF << 8) | MOTOR as u32);
+
+        let can: CanFrame = Frame {
+            src_id: HOST,
+            dst_id: MOTOR,
+            message: Message::MotionControl(MotionControl {
+                torque: -12.0 + 24.0 * (0x1234 as f32 + 0.5) / 65535.0,
+                angle: 0.0,
+                velocity: 0.0,
+                kp: 0.0,
+                kd: 0.0,
+            }),
+        }
+        .into();
+        assert_eq!((can.id() >> 8) & 0xFFFF, 0x1234);
+    }
+
+    #[test]
+    fn motor_feedback_decodes_spec_identifier() {
+        // Spec 4.1.3: bits 7-0 host id, bits 15-8 motor id, bits 21-16 faults,
+        // bits 23-22 mode, bits 28-24 = 2
+        let id =
+            (2 << 24) | (0b10 << 22) | (1 << 16) | (1 << 19) | ((MOTOR as u32) << 8) | HOST as u32;
+        let frame: Frame = CanFrame::from_id(id, [0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x2C])
+            .try_into()
+            .unwrap();
+        assert_eq!(frame.src_id, MOTOR);
+        assert_eq!(frame.dst_id, HOST);
+        let Message::MotorFeedback(fb) = frame.message else {
+            panic!("expected feedback, got {:?}", frame.message);
+        };
+        assert!(matches!(fb.mode, ModeStatus::Run));
+        assert!(fb.fault);
+        assert!(fb.undervoltage_fault);
+        assert!(fb.magnetic_encoding_failure);
+        assert!(!fb.over_current);
+        assert!(!fb.over_temperature);
+        assert!(!fb.hall_encoding_failure);
+        assert!(!fb.not_calibrated);
+        assert!(approx(fb.current_temperature, 30.0, 1e-4));
+    }
+
+    #[test]
+    fn motor_feedback_each_fault_bit_maps_to_its_flag() {
+        let flags: [(u32, fn(&MotorFeedback) -> bool); 6] = [
+            (16, |f| f.undervoltage_fault),
+            (17, |f| f.over_current),
+            (18, |f| f.over_temperature),
+            (19, |f| f.magnetic_encoding_failure),
+            (20, |f| f.hall_encoding_failure),
+            (21, |f| f.not_calibrated),
+        ];
+        for (bit, get) in flags {
+            let id = (2 << 24) | (1 << bit) | ((MOTOR as u32) << 8) | HOST as u32;
+            let fb = MotorFeedback::from(CanFrame::from_id(id, [0; 8]));
+            assert!(get(&fb), "bit {bit} not decoded");
+            assert!(fb.fault, "bit {bit} should set fault");
+        }
+        let id = (2 << 24) | ((MOTOR as u32) << 8) | HOST as u32;
+        let fb = MotorFeedback::from(CanFrame::from_id(id, [0; 8]));
+        assert!(!fb.fault);
+        assert!(matches!(fb.mode, ModeStatus::Reset));
+    }
+
+    #[test]
+    fn error_report_decodes_motor_as_source() {
+        // Spec 4.1.10: bits 15-8 host id, bits 7-0 motor id
+        let id = (21 << 24) | ((HOST as u32) << 8) | MOTOR as u32;
+        let frame: Frame = CanFrame::from_id(id, [0x01, 0, 0, 0, 0x01, 0, 0, 0])
+            .try_into()
+            .unwrap();
+        assert_eq!(frame.src_id, MOTOR);
+        assert_eq!(frame.dst_id, HOST);
+        assert!(matches!(
+            frame.message,
+            Message::ErrorReport {
+                fault: 1,
+                warning: 1
+            }
+        ));
+    }
+
+    #[test]
+    fn unknown_communication_type_is_an_error() {
+        let res: Result<Frame, _> = CanFrame::from_id(30 << 24, [0; 8]).try_into();
+        assert!(matches!(res, Err(ProtoError::UnknownCommunicationType(30))));
+    }
+
+    // --- Round trips ----------------------------------------------------
+
+    #[test]
+    fn roundtrip_simple_messages() {
+        let messages = [
+            Message::DeviceID([1, 2, 3, 4, 5, 6, 7, 8]),
+            Message::EnableDevice,
+            Message::DisableDevice,
+            Message::SetMechanicalZeroPosition,
+            Message::SetCANID(0x42),
+            Message::ErrorReport {
+                fault: 0x0001_0080,
+                warning: 1,
+            },
+        ];
+        for message in messages {
+            let frame = Frame {
+                src_id: HOST,
+                dst_id: MOTOR,
+                message,
+            };
+            let back = roundtrip(frame);
+            assert_eq!(back, frame, "round trip of {message:?}");
+        }
+    }
+
+    fn all_parameters() -> Vec<Parameter> {
+        vec![
+            Parameter::RunMode(RunMode::OperationControl),
+            Parameter::RunMode(RunMode::Position),
+            Parameter::RunMode(RunMode::Speed),
+            Parameter::RunMode(RunMode::Current),
+            Parameter::IqRef(1.5),
+            Parameter::SpdRef(-2.25),
+            Parameter::LimitTorque(12.0),
+            Parameter::CurKp(0.125),
+            Parameter::CurKi(0.0158),
+            Parameter::CurFiltGain(0.1),
+            Parameter::LocRef(-3.5),
+            Parameter::LimitSpd(30.0),
+            Parameter::LimitCur(23.0),
+            Parameter::MechPos(6.28),
+            Parameter::IqFilter(-1.0),
+            Parameter::MechVeloc(10.0),
+            Parameter::Vbus(24.1),
+            Parameter::Rotation(-3),
+            Parameter::Rotation(1234),
+            Parameter::LocKp(30.0),
+            Parameter::SpdKp(1.0),
+            Parameter::SpdKi(0.002),
+        ]
+    }
+
+    #[test]
+    fn roundtrip_every_parameter_read_and_write() {
+        for param in all_parameters() {
+            for message in [
+                Message::ReadSingleParam(param),
+                Message::WriteSingleParam(param),
+            ] {
+                let frame = Frame {
+                    src_id: HOST,
+                    dst_id: MOTOR,
+                    message,
+                };
+                assert_eq!(roundtrip(frame), frame, "round trip of {message:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn parameter_index_matches_spec() {
+        let indices: Vec<u16> = all_parameters().iter().map(Parameter::index).collect();
+        assert_eq!(
+            indices,
+            vec![
+                0x7005, 0x7005, 0x7005, 0x7005, 0x7006, 0x700A, 0x700B, 0x7010, 0x7011, 0x7014,
+                0x7016, 0x7017, 0x7018, 0x7019, 0x701A, 0x701B, 0x701C, 0x701D, 0x701D, 0x701E,
+                0x701F, 0x7020
+            ]
+        );
+    }
+
+    #[test]
+    fn parameter_payload_layout() {
+        // index LE in bytes 0-1, value LE from byte 4
+        assert_eq!(
+            Parameter::LocRef(1.0).to_can_data(),
+            [0x16, 0x70, 0, 0, 0x00, 0x00, 0x80, 0x3F]
+        );
+        assert_eq!(
+            Parameter::RunMode(RunMode::Speed).to_can_data(),
+            [0x05, 0x70, 0, 0, 2, 0, 0, 0]
+        );
+        assert_eq!(
+            Parameter::Rotation(-2).to_can_data(),
+            [0x1D, 0x70, 0, 0, 0xFE, 0xFF, 0, 0]
+        );
+    }
+
+    #[test]
+    fn unknown_parameter_index_is_an_error() {
+        let id = (17 << 24) | ((MOTOR as u32) << 8) | HOST as u32;
+        let res: Result<Frame, _> =
+            CanFrame::from_id(id, [0x99, 0x70, 0, 0, 0, 0, 0, 0]).try_into();
+        assert!(matches!(res, Err(ProtoError::UnknownParameter(0x7099))));
+    }
+
+    #[test]
+    fn roundtrip_motion_control() {
+        let mc = MotionControl {
+            torque: -3.0,
+            angle: 1.0,
+            velocity: -12.5,
+            kp: 42.0,
+            kd: 0.75,
+        };
+        let back = roundtrip(Frame {
+            src_id: HOST,
+            dst_id: MOTOR,
+            message: Message::MotionControl(mc),
+        });
+        assert_eq!(back.dst_id, MOTOR);
+        let Message::MotionControl(got) = back.message else {
+            panic!("expected motion control");
+        };
+        assert!(approx(got.torque, mc.torque, 24.0 / 65535.0 * 1.01));
+        assert!(approx(got.angle, mc.angle, 8.0 * PIf32 / 65535.0 * 1.01));
+        assert!(approx(got.velocity, mc.velocity, 60.0 / 65535.0 * 1.01));
+        assert!(approx(got.kp, mc.kp, 500.0 / 65535.0 * 1.01));
+        assert!(approx(got.kd, mc.kd, 5.0 / 65535.0 * 1.01));
+    }
+
+    #[test]
+    fn roundtrip_motor_feedback() {
+        let fb = MotorFeedback {
+            fault: true,
+            not_calibrated: false,
+            hall_encoding_failure: true,
+            magnetic_encoding_failure: false,
+            over_temperature: true,
+            over_current: false,
+            undervoltage_fault: false,
+            mode: ModeStatus::Calibration,
+            current_angle: -2.0,
+            current_angular_velocity: 7.5,
+            current_torque: 1.25,
+            current_temperature: 31.4,
+        };
+        let back = roundtrip(Frame {
+            src_id: MOTOR,
+            dst_id: HOST,
+            message: Message::MotorFeedback(fb),
+        });
+        assert_eq!(back.src_id, MOTOR);
+        assert_eq!(back.dst_id, HOST);
+        let Message::MotorFeedback(got) = back.message else {
+            panic!("expected feedback");
+        };
+        assert!(got.fault && got.hall_encoding_failure && got.over_temperature);
+        assert!(!got.not_calibrated && !got.magnetic_encoding_failure);
+        assert!(!got.over_current && !got.undervoltage_fault);
+        assert!(matches!(got.mode, ModeStatus::Calibration));
+        assert!(approx(
+            got.current_angle,
+            fb.current_angle,
+            8.0 * PIf32 / 65535.0 * 1.01
+        ));
+        assert!(approx(
+            got.current_angular_velocity,
+            fb.current_angular_velocity,
+            60.0 / 65535.0 * 1.01
+        ));
+        assert!(approx(
+            got.current_torque,
+            fb.current_torque,
+            24.0 / 65535.0 * 1.01
+        ));
+        assert!(approx(got.current_temperature, 31.4, 0.1 + 1e-4));
+    }
+
+    // --- Scaling ----------------------------------------------------------
+
+    fn u16_at(data: &[u8; 8], i: usize) -> u16 {
+        u16::from_be_bytes([data[i], data[i + 1]])
+    }
+
+    #[test]
+    fn motion_control_scaling_uses_documented_ranges() {
+        let min = MotionControl {
+            torque: -12.0,
+            angle: -4.0 * PIf32,
+            velocity: -30.0,
+            kp: 0.0,
+            kd: 0.0,
+        };
+        let data = min.to_can_data();
+        assert_eq!(
+            [
+                u16_at(&data, 0),
+                u16_at(&data, 2),
+                u16_at(&data, 4),
+                u16_at(&data, 6)
+            ],
+            [0; 4]
+        );
+        assert_eq!(min.to_ext_id_data(), [0, 0]);
+
+        let max = MotionControl {
+            torque: 12.0,
+            angle: 4.0 * PIf32,
+            velocity: 30.0,
+            kp: 500.0,
+            kd: 5.0,
+        };
+        let data = max.to_can_data();
+        assert_eq!(
+            [
+                u16_at(&data, 0),
+                u16_at(&data, 2),
+                u16_at(&data, 4),
+                u16_at(&data, 6)
+            ],
+            [0xFFFF; 4]
+        );
+        assert_eq!(max.to_ext_id_data(), [0xFF, 0xFF]);
+
+        let mid = MotionControl {
+            torque: 0.0,
+            angle: 0.0,
+            velocity: 0.0,
+            kp: 250.0,
+            kd: 2.5,
+        };
+        let data = mid.to_can_data();
+        for i in [0, 2, 4, 6] {
+            assert!(
+                (0x7FFF..=0x8000).contains(&u16_at(&data, i)),
+                "field at {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn motion_control_values_are_clamped() {
+        let over = MotionControl {
+            torque: 100.0,
+            angle: 100.0,
+            velocity: 100.0,
+            kp: 1000.0,
+            kd: 10.0,
+        };
+        let data = over.to_can_data();
+        assert_eq!(
+            [
+                u16_at(&data, 0),
+                u16_at(&data, 2),
+                u16_at(&data, 4),
+                u16_at(&data, 6)
+            ],
+            [0xFFFF; 4]
+        );
+        let under = MotionControl {
+            torque: -100.0,
+            angle: -100.0,
+            velocity: -100.0,
+            kp: -1.0,
+            kd: -1.0,
+        };
+        assert_eq!(under.to_can_data(), [0; 8]);
+        assert_eq!(under.to_ext_id_data(), [0, 0]);
+    }
+
+    #[test]
+    fn motor_feedback_scaling_uses_documented_ranges() {
+        let id = (2 << 24) | ((MOTOR as u32) << 8) | HOST as u32;
+        let fb = MotorFeedback::from(CanFrame::from_id(
+            id,
+            [0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x01, 0x90],
+        ));
+        assert!(approx(fb.current_angle, 4.0 * PIf32, 1e-4));
+        assert!(approx(fb.current_angular_velocity, -30.0, 1e-4));
+        assert!(approx(fb.current_torque, 12.0, 1e-4));
+        assert!(approx(fb.current_temperature, 40.0, 1e-4));
+
+        let fb = MotorFeedback::from(CanFrame::from_id(
+            id,
+            [0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00],
+        ));
+        assert!(approx(fb.current_angle, -4.0 * PIf32, 1e-4));
+        assert!(approx(fb.current_angular_velocity, 30.0, 1e-4));
+        assert!(approx(fb.current_torque, -12.0, 1e-4));
+        assert!(approx(fb.current_temperature, 0.0, 1e-4));
+    }
+
+    #[test]
+    fn motor_feedback_encodes_temperature_times_ten() {
+        let fb = MotorFeedback {
+            fault: false,
+            not_calibrated: false,
+            hall_encoding_failure: false,
+            magnetic_encoding_failure: false,
+            over_temperature: false,
+            over_current: false,
+            undervoltage_fault: false,
+            mode: ModeStatus::Run,
+            current_angle: 0.0,
+            current_angular_velocity: 0.0,
+            current_torque: 0.0,
+            current_temperature: 40.0,
+        };
+        let data = fb.to_can_data();
+        assert_eq!(u16_at(&data, 6), 400);
     }
 }
