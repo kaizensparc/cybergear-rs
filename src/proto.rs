@@ -196,7 +196,7 @@ impl Message {
 
     pub fn to_can_data(&self) -> [u8; 8] {
         match self {
-            Message::DeviceID(di) => di.clone(),
+            Message::DeviceID(di) => *di,
             Message::MotionControl(mc) => mc.to_can_data(),
             Message::MotorFeedback(mf) => mf.to_can_data(),
             Message::EnableDevice => [0; 8],
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn from_id_splits_identifier_into_ext_id_bytes() {
-        let frame = CanFrame::from_id(0x12_3456_78 & 0x1FFF_FFFF, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let frame = CanFrame::from_id(0x1234_5678, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(frame.ext_id, [0x78, 0x56, 0x34, 0x12]);
         assert_eq!(frame.data, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
@@ -656,7 +656,8 @@ mod tests {
 
     #[test]
     fn motor_feedback_each_fault_bit_maps_to_its_flag() {
-        let flags: [(u32, fn(&MotorFeedback) -> bool); 6] = [
+        type Getter = fn(&MotorFeedback) -> bool;
+        let flags: [(u32, Getter); 6] = [
             (16, |f| f.undervoltage_fault),
             (17, |f| f.over_current),
             (18, |f| f.over_temperature),
@@ -741,7 +742,7 @@ mod tests {
             Parameter::LocRef(-3.5),
             Parameter::LimitSpd(30.0),
             Parameter::LimitCur(23.0),
-            Parameter::MechPos(6.28),
+            Parameter::MechPos(5.5),
             Parameter::IqFilter(-1.0),
             Parameter::MechVeloc(10.0),
             Parameter::Vbus(24.1),
