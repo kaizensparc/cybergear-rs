@@ -1,18 +1,46 @@
+//! Leader/follower demo for two CyberGear motors.
+//!
+//! Linux + SocketCAN (default):   cargo run --example demo -- can0
+//! USB-CAN dongle:                cargo run --example demo --features canusb -- /dev/ttyUSB0
+
 use anyhow::Result;
 use std::time::Duration;
 
-use cybergear_rs::controller::{self, Controller};
-use cybergear_rs::{canusb, proto as cybergear_proto};
+use cybergear_rs::controller::Controller;
+use cybergear_rs::proto as cybergear_proto;
+use cybergear_rs::transport::CanTransport;
+
+type Motors = Controller<Box<dyn CanTransport>>;
 
 const MOT_FRNT: u8 = 127;
 const MOT_BACK: u8 = 64;
 
+#[allow(unreachable_code, unused_variables)]
+fn open_transport(path: &str) -> Result<Box<dyn CanTransport>> {
+    #[cfg(feature = "canusb")]
+    if path.starts_with("/dev/") {
+        let t = cybergear_rs::transport::canusb::CanUsbTransport::open(path)?;
+        return Ok(Box::new(t));
+    }
+    #[cfg(all(feature = "socketcan", target_os = "linux"))]
+    {
+        let t = cybergear_rs::transport::socketcan::SocketCanTransport::open(path)?;
+        return Ok(Box::new(t));
+    }
+    anyhow::bail!(
+        "no CAN transport available for {path:?} (enable feature `socketcan` on Linux or `canusb`)"
+    )
+}
+
 fn main() -> Result<()> {
-    println!("Serial port open");
+    env_logger::init();
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "can0".to_string());
+    let can = open_transport(&path)?;
+    println!("CAN transport {path} open");
 
-    let can = canusb::CANUSB::new("/dev/ttyUSB0");
-
-    let mut motors = controller::Controller::new(can, 1, vec![MOT_FRNT, MOT_BACK]);
+    let mut motors = Controller::new(can, 1, [MOT_FRNT, MOT_BACK]);
 
     println!("Get device IDs");
     let device_id_front = motors.get_device_id(MOT_FRNT)?;
@@ -53,7 +81,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn position(motors: &mut Controller) -> Result<()> {
+#[allow(dead_code)]
+fn position(motors: &mut Motors) -> Result<()> {
     motors.write_parameter(MOT_BACK, cybergear_proto::Parameter::LimitSpd(30f32))?;
     motors.write_parameter(MOT_FRNT, cybergear_proto::Parameter::LimitSpd(30f32))?;
     loop {
@@ -81,7 +110,8 @@ fn position(motors: &mut Controller) -> Result<()> {
     }
 }
 
-fn speed(motors: &mut Controller) -> Result<()> {
+#[allow(dead_code)]
+fn speed(motors: &mut Motors) -> Result<()> {
     println!("Set speed mode");
     motors.write_parameter(MOT_BACK, cybergear_proto::Parameter::SpdRef(0f32))?;
     motors.write_parameter(MOT_FRNT, cybergear_proto::Parameter::SpdRef(0f32))?;
@@ -102,7 +132,8 @@ fn speed(motors: &mut Controller) -> Result<()> {
     }
 }
 
-fn rotation(motors: &mut Controller) -> Result<()> {
+#[allow(dead_code)]
+fn rotation(motors: &mut Motors) -> Result<()> {
     for i in 1..360 {
         motors.write_parameter(
             MOT_FRNT,
@@ -112,7 +143,7 @@ fn rotation(motors: &mut Controller) -> Result<()> {
     Ok(())
 }
 
-fn leader_follower_position(motors: &mut Controller) -> Result<()> {
+fn leader_follower_position(motors: &mut Motors) -> Result<()> {
     println!("Set current mode");
     motors.set_run_mode(MOT_BACK, cybergear_proto::RunMode::Current)?;
     motors.set_run_mode(MOT_FRNT, cybergear_proto::RunMode::Position)?;
@@ -124,6 +155,9 @@ fn leader_follower_position(motors: &mut Controller) -> Result<()> {
     loop {
         motors.write_parameter(MOT_BACK, cybergear_proto::Parameter::LocRef(0f32))?;
         let mot_fb_back = motors.get_motor_feedback(MOT_BACK)?;
+        if motors.last_feedback_age(MOT_BACK) > Some(Duration::from_millis(100)) {
+            anyhow::bail!("stale feedback from leader motor");
+        }
 
         motors.write_parameter(
             MOT_FRNT,
@@ -132,7 +166,8 @@ fn leader_follower_position(motors: &mut Controller) -> Result<()> {
     }
 }
 
-fn leader_follower_current(motors: &mut Controller) -> Result<()> {
+#[allow(dead_code)]
+fn leader_follower_current(motors: &mut Motors) -> Result<()> {
     println!("Set current mode");
     motors.set_run_mode(MOT_BACK, cybergear_proto::RunMode::Current)?;
     motors.set_run_mode(MOT_FRNT, cybergear_proto::RunMode::Current)?;
