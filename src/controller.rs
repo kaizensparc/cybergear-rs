@@ -137,7 +137,11 @@ impl<T: CanTransport> Controller<T> {
 
     /// Read a parameter and wait for the reply. The value carried by `param`
     /// is ignored; only its index matters (pass e.g. `Parameter::Vbus(0.0)`).
-    pub fn read_parameter(&mut self, motor_id: u8, param: Parameter) -> Result<Parameter, MotorError> {
+    pub fn read_parameter(
+        &mut self,
+        motor_id: u8,
+        param: Parameter,
+    ) -> Result<Parameter, MotorError> {
         let index = param.index();
         self.registered_mut(motor_id)?.parameters.remove(&index);
         self.send(motor_id, Message::ReadSingleParam(param))?;
@@ -253,7 +257,10 @@ impl<T: CanTransport> Controller<T> {
                 | Message::SetMechanicalZeroPosition
                 | Message::SetCANID(_)
                 | Message::WriteSingleParam(_) => {}
-                _ => warn!("frame from unregistered motor {}: {:?}", frame.src_id, frame.message),
+                _ => warn!(
+                    "frame from unregistered motor {}: {:?}",
+                    frame.src_id, frame.message
+                ),
             },
         }
     }
@@ -263,9 +270,11 @@ impl<T: CanTransport> Controller<T> {
 mod tests {
     use super::*;
     use crate::motor::MotorError;
-    use crate::proto::{CanFrame, Frame, Message, ModeStatus, MotionControl, MotorFeedback, Parameter, RunMode};
-    use crate::transport::mock::MockTransport;
+    use crate::proto::{
+        CanFrame, Frame, Message, ModeStatus, MotionControl, MotorFeedback, Parameter, RunMode,
+    };
     use crate::transport::TransportError;
+    use crate::transport::mock::MockTransport;
     use std::time::Duration;
 
     const HOST: u8 = 1;
@@ -326,7 +335,10 @@ mod tests {
     #[test]
     fn commands_to_unregistered_motor_fail_without_sending() {
         let (mock, mut ctrl) = setup();
-        assert!(matches!(ctrl.enable_motor(5), Err(MotorError::Unregistered(5))));
+        assert!(matches!(
+            ctrl.enable_motor(5),
+            Err(MotorError::Unregistered(5))
+        ));
         assert!(mock.sent().is_empty());
     }
 
@@ -344,7 +356,10 @@ mod tests {
     fn set_zero_position_sends_comm_type_6() {
         let (mock, mut ctrl) = setup();
         ctrl.set_zero_position(M1).unwrap();
-        assert_eq!(mock.sent(), vec![(id(6, HOST as u32, M1), [1, 0, 0, 0, 0, 0, 0, 0])]);
+        assert_eq!(
+            mock.sent(),
+            vec![(id(6, HOST as u32, M1), [1, 0, 0, 0, 0, 0, 0, 0])]
+        );
     }
 
     #[test]
@@ -363,7 +378,10 @@ mod tests {
         ctrl.write_parameter(M2, Parameter::LocRef(1.0)).unwrap();
         assert_eq!(
             mock.sent(),
-            vec![(id(18, HOST as u32, M2), [0x16, 0x70, 0, 0, 0, 0, 0x80, 0x3F])]
+            vec![(
+                id(18, HOST as u32, M2),
+                [0x16, 0x70, 0, 0, 0, 0, 0x80, 0x3F]
+            )]
         );
     }
 
@@ -387,10 +405,16 @@ mod tests {
     #[test]
     fn feedback_updates_motor_state() {
         let (mock, mut ctrl) = setup();
-        assert!(matches!(ctrl.get_motor_feedback(M1), Err(MotorError::NoFeedback(M1))));
+        assert!(matches!(
+            ctrl.get_motor_feedback(M1),
+            Err(MotorError::NoFeedback(M1))
+        ));
         assert_eq!(ctrl.last_feedback_age(M1), None);
 
-        mock.push_rx(reply(M1, Message::MotorFeedback(feedback(1.0))).0, reply(M1, Message::MotorFeedback(feedback(1.0))).1);
+        mock.push_rx(
+            reply(M1, Message::MotorFeedback(feedback(1.0))).0,
+            reply(M1, Message::MotorFeedback(feedback(1.0))).1,
+        );
         assert_eq!(ctrl.poll().unwrap(), 1);
 
         let fb = ctrl.get_motor_feedback(M1).unwrap();
@@ -458,7 +482,10 @@ mod tests {
     fn get_device_id_times_out_without_reply() {
         let (_mock, mut ctrl) = setup();
         ctrl.set_response_timeout(Duration::from_millis(5));
-        assert!(matches!(ctrl.get_device_id(M1), Err(MotorError::Timeout(M1))));
+        assert!(matches!(
+            ctrl.get_device_id(M1),
+            Err(MotorError::Timeout(M1))
+        ));
     }
 
     #[test]
@@ -478,8 +505,10 @@ mod tests {
     #[test]
     fn read_parameter_ignores_stale_values() {
         let (mock, mut ctrl) = setup();
-        mock.push_rx(reply(M2, Message::ReadSingleParam(Parameter::Vbus(24.0))).0,
-                     reply(M2, Message::ReadSingleParam(Parameter::Vbus(24.0))).1);
+        mock.push_rx(
+            reply(M2, Message::ReadSingleParam(Parameter::Vbus(24.0))).0,
+            reply(M2, Message::ReadSingleParam(Parameter::Vbus(24.0))).1,
+        );
         ctrl.poll().unwrap();
         ctrl.set_response_timeout(Duration::from_millis(5));
         // no new reply: must time out instead of returning the cached value
@@ -504,14 +533,23 @@ mod tests {
     #[test]
     fn set_can_id_refuses_an_id_already_in_use() {
         let (mock, mut ctrl) = setup();
-        assert!(matches!(ctrl.set_can_id(M1, M2), Err(MotorError::IdInUse(M2))));
+        assert!(matches!(
+            ctrl.set_can_id(M1, M2),
+            Err(MotorError::IdInUse(M2))
+        ));
         assert!(mock.sent().is_empty());
     }
 
     #[test]
     fn error_reports_are_recorded() {
         let (mock, mut ctrl) = setup();
-        let (rid, rdata) = reply(M1, Message::ErrorReport { fault: 0x80, warning: 1 });
+        let (rid, rdata) = reply(
+            M1,
+            Message::ErrorReport {
+                fault: 0x80,
+                warning: 1,
+            },
+        );
         mock.push_rx(rid, rdata);
         ctrl.poll().unwrap();
         let report = ctrl.motor(M1).unwrap().last_fault_report.unwrap();

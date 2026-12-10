@@ -8,11 +8,11 @@ default = ["socketcan"]
 # Linux SocketCAN transport (no-op on other targets)
 socketcan = []
 # Waveshare USB-CAN-A serial dongle transport
-canusb = []
+canusb = ["dep:serial"]
 
 [dependencies]
 log = "0.4"
-serial = "0.4.0"
+serial = { version = "0.4.0", optional = true }
 thiserror = "2.0.12"
 
 [dev-dependencies]

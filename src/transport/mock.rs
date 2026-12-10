@@ -173,7 +173,10 @@ mod tests {
         let mut mock = MockTransport::new();
         mock.send(0x0300_017F, &[1; 8]).unwrap();
         mock.send(0x0400_017F, &[2; 8]).unwrap();
-        assert_eq!(mock.sent(), vec![(0x0300_017F, [1; 8]), (0x0400_017F, [2; 8])]);
+        assert_eq!(
+            mock.sent(),
+            vec![(0x0300_017F, [1; 8]), (0x0400_017F, [2; 8])]
+        );
         assert_eq!(mock.take_sent().len(), 2);
         assert!(mock.sent().is_empty());
     }
@@ -235,7 +238,10 @@ mod tests {
         let mut mock = MockTransport::new();
         mock.fail_next_send(TransportError::TxQueueFull);
         mock.fail_next_recv(TransportError::BusOff);
-        assert!(matches!(mock.send(1, &[0; 8]), Err(TransportError::TxQueueFull)));
+        assert!(matches!(
+            mock.send(1, &[0; 8]),
+            Err(TransportError::TxQueueFull)
+        ));
         assert!(mock.send(1, &[0; 8]).is_ok());
         assert!(matches!(mock.recv(T0), Err(TransportError::BusOff)));
         assert!(matches!(mock.recv(T0), Ok(None)));

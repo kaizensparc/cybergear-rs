@@ -5,7 +5,6 @@
 //! - [`controller`]: [`Controller`], drives motors over a transport.
 //! - [`motor`]: per-motor state and [`MotorError`].
 
-pub mod canusb;
 pub mod controller;
 pub mod motor;
 pub mod proto;
