@@ -3,6 +3,13 @@ name = "cybergear-rs"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["socketcan"]
+# Linux SocketCAN transport (no-op on other targets)
+socketcan = []
+# Waveshare USB-CAN-A serial dongle transport
+canusb = []
+
 [dependencies]
 serial = "0.4.0"
 thiserror = "2.0.12"
