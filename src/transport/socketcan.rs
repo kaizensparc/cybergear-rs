@@ -129,7 +129,7 @@ impl CanTransport for SocketCanTransport {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = super::deadline_after(timeout);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let res = if remaining.is_zero() {

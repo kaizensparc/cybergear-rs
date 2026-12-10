@@ -16,6 +16,14 @@ pub mod mock;
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
 pub mod socketcan;
 
+/// `now + timeout`, saturating instead of panicking on overflow.
+pub(crate) fn deadline_after(timeout: Duration) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(Duration::from_secs(u32::MAX as u64)))
+        .unwrap_or(now)
+}
+
 /// Errors reported by a [`CanTransport`].
 #[derive(Debug, Error)]
 #[non_exhaustive]

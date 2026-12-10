@@ -211,7 +211,7 @@ impl<T: CanTransport> Controller<T> {
         motor_id: u8,
         extract: impl Fn(&CybergearMotor) -> Option<R>,
     ) -> Result<R, MotorError> {
-        let deadline = Instant::now() + self.response_timeout;
+        let deadline = crate::transport::deadline_after(self.response_timeout);
         loop {
             if let Some(value) = self.motors.get(&motor_id).and_then(&extract) {
                 return Ok(value);
@@ -476,6 +476,15 @@ mod tests {
         assert_eq!(ctrl.get_device_id(M1).unwrap(), uid);
         assert_eq!(ctrl.get_device_id(M1).unwrap(), uid);
         assert_eq!(mock.sent().len(), 1, "second call must hit the cache");
+    }
+
+    #[test]
+    fn huge_response_timeout_does_not_overflow() {
+        let (mock, mut ctrl) = setup();
+        ctrl.set_response_timeout(Duration::MAX);
+        let uid = [8; 8];
+        mock.reply_on_send(id(0, HOST as u32, M1), [(id(0, M1 as u32, 0xFE), uid)]);
+        assert_eq!(ctrl.get_device_id(M1).unwrap(), uid);
     }
 
     #[test]

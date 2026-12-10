@@ -150,7 +150,7 @@ impl CanTransport for CanUsbTransport {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = super::deadline_after(timeout);
         let mut buf = [0u8; 64];
         loop {
             if let Some(frame) = self.parser.next_frame() {
