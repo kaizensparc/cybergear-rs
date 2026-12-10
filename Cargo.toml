@@ -2,6 +2,10 @@
 name = "cybergear-rs"
 version = "0.1.0"
 edition = "2024"
+description = "Xiaomi CyberGear micromotor driver with pluggable CAN transports (SocketCAN, USB-CAN)"
+license = "MIT"
+repository = "https://github.com/kaizensparc/cybergear-rs"
+readme = "README.md"
 
 [features]
 default = ["socketcan"]
