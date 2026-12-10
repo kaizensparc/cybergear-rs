@@ -1,6 +1,6 @@
 use crate::canusb::CANUSB;
-use crate::cybergear::{CybergearMotor, MotorError};
-use crate::cybergear_proto::*;
+use crate::motor::{CybergearMotor, MotorError};
+use crate::proto::*;
 use std::collections::HashMap;
 
 pub struct Controller {

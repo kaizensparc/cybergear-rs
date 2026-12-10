@@ -1,4 +1,4 @@
-use crate::cybergear_proto::{Message, ModeStatus, MotorFeedback, RunMode};
+use crate::proto::{Message, ModeStatus, MotorFeedback, RunMode};
 use thiserror::Error;
 
 #[derive(Error, Debug)]

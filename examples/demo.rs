@@ -1,12 +1,8 @@
 use anyhow::Result;
 use std::time::Duration;
 
-mod canusb;
-mod cybercontrol;
-mod cybergear;
-mod cybergear_proto;
-
-use cybercontrol::Controller;
+use cybergear_rs::controller::{self, Controller};
+use cybergear_rs::{canusb, proto as cybergear_proto};
 
 const MOT_FRNT: u8 = 127;
 const MOT_BACK: u8 = 64;
@@ -16,7 +12,7 @@ fn main() -> Result<()> {
 
     let can = canusb::CANUSB::new("/dev/ttyUSB0");
 
-    let mut motors = cybercontrol::Controller::new(can, 1, vec![MOT_FRNT, MOT_BACK]);
+    let mut motors = controller::Controller::new(can, 1, vec![MOT_FRNT, MOT_BACK]);
 
     println!("Get device IDs");
     let device_id_front = motors.get_device_id(MOT_FRNT)?;
