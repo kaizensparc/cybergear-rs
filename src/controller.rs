@@ -2,7 +2,8 @@
 
 use crate::motor::{CybergearMotor, FaultEvent, MotorError, Request};
 use crate::proto::{
-    CanFrame, Frame, Message, MotionControl, MotorFeedback, Parameter, ProtoError, RunMode,
+    CanFrame, Frame, Message, ModeStatus, MotionControl, MotorFeedback, Parameter, ProtoError,
+    RunMode,
 };
 use crate::transport::CanTransport;
 use log::{debug, info, trace, warn};
@@ -201,6 +202,16 @@ impl<T: CanTransport> Controller<T> {
         motor_id: u8,
         param: Parameter,
     ) -> Result<Parameter, MotorError> {
+        self.read_parameter_timeout(motor_id, param, self.response_timeout)
+    }
+
+    /// [`read_parameter`](Self::read_parameter) with an explicit timeout.
+    pub fn read_parameter_timeout(
+        &mut self,
+        motor_id: u8,
+        param: Parameter,
+        timeout: Duration,
+    ) -> Result<Parameter, MotorError> {
         let index = param.index();
         self.registered(motor_id)?;
         self.poll()?;
@@ -208,9 +219,7 @@ impl<T: CanTransport> Controller<T> {
         self.send(motor_id, Message::ReadSingleParam(param))?;
         let expect =
             Expect::new(motor_id, Request::ReadParameter(index), COMM_READ_PARAM).with_index(index);
-        self.wait_for(expect, self.response_timeout, |m| {
-            m.parameter_since(index, since)
-        })
+        self.wait_for(expect, timeout, |m| m.parameter_since(index, since))
     }
 
     /// Write a parameter (fire-and-forget). The value is checked first
@@ -221,6 +230,182 @@ impl<T: CanTransport> Controller<T> {
         self.command(motor_id, Message::WriteSingleParam(param))
     }
 
+    /// Write a parameter, then read it back (communication type 17) and check
+    /// it matches within `tolerance` (exactly for `RunMode`/`Rotation`).
+    /// Returns the value read back. Each of the two exchanges waits at most
+    /// `timeout`. Fails with [`MotorError::VerifyMismatch`] on a different
+    /// value, [`MotorError::Timeout`] if the read is not answered.
+    ///
+    /// Meant for configuration and enable paths, not for per-tick setpoints.
+    pub fn write_parameter_verified(
+        &mut self,
+        motor_id: u8,
+        param: Parameter,
+        tolerance: f32,
+        timeout: Duration,
+    ) -> Result<Parameter, MotorError> {
+        self.write_parameter(motor_id, param)?;
+        let read = self.read_parameter_timeout(motor_id, param, timeout)?;
+        let same = match (param.as_f32(), read.as_f32()) {
+            (Some(w), Some(r)) => (w - r).abs() <= tolerance.abs(),
+            _ => read == param,
+        };
+        if same {
+            Ok(read)
+        } else {
+            Err(MotorError::VerifyMismatch {
+                motor: motor_id,
+                written: param,
+                read,
+            })
+        }
+    }
+
+    /// Enable and wait (at most `timeout`) for a feedback frame received after
+    /// the Enable that shows the motor in `Run` mode without a fault. Returns
+    /// that feedback. Fails with [`MotorError::Fault`] if a fault is active
+    /// (nothing is sent) or reported meanwhile, [`MotorError::Unconfirmed`] if
+    /// feedback arrived but never showed `Run`, [`MotorError::Timeout`] if no
+    /// feedback arrived.
+    pub fn enable_motor_confirmed(
+        &mut self,
+        motor_id: u8,
+        timeout: Duration,
+    ) -> Result<MotorFeedback, MotorError> {
+        self.registered(motor_id)?;
+        self.poll()?;
+        self.refuse_if_faulted(motor_id)?;
+        self.confirmed(
+            motor_id,
+            Message::EnableDevice,
+            Request::Enable,
+            timeout,
+            |f| f.mode == ModeStatus::Run && !f.fault,
+        )
+    }
+
+    /// Disable (stop) and wait (at most `timeout`) for feedback received after
+    /// the Disable that shows the motor in `Reset` mode. See
+    /// [`enable_motor_confirmed`](Self::enable_motor_confirmed) for the errors
+    /// (a fault report during the wait does not fail a Disable).
+    pub fn disable_motor_confirmed(
+        &mut self,
+        motor_id: u8,
+        timeout: Duration,
+    ) -> Result<MotorFeedback, MotorError> {
+        self.confirmed_no_fault_check(
+            motor_id,
+            Message::DisableDevice,
+            Request::Disable,
+            timeout,
+            |f| f.mode == ModeStatus::Reset,
+        )
+    }
+
+    /// Set the mechanical zero and wait (at most `timeout`) for feedback
+    /// received after the command.
+    pub fn set_zero_position_confirmed(
+        &mut self,
+        motor_id: u8,
+        timeout: Duration,
+    ) -> Result<MotorFeedback, MotorError> {
+        self.confirmed(
+            motor_id,
+            Message::SetMechanicalZeroPosition,
+            Request::SetZero,
+            timeout,
+            |_| true,
+        )
+    }
+
+    /// [`clear_fault`](Self::clear_fault) and wait (at most `timeout`) for
+    /// feedback received after it that shows `Reset` mode and no fault flag.
+    pub fn clear_fault_confirmed(
+        &mut self,
+        motor_id: u8,
+        timeout: Duration,
+    ) -> Result<MotorFeedback, MotorError> {
+        self.registered(motor_id)?;
+        self.poll()?;
+        self.registered_mut(motor_id)?.mark_fault_cleared();
+        self.confirmed(
+            motor_id,
+            Message::ClearFault,
+            Request::ClearFault,
+            timeout,
+            |f| f.mode == ModeStatus::Reset && !f.fault,
+        )
+    }
+
+    /// Send `message` and wait for type-2 feedback received after it that
+    /// satisfies `ok`; a fault report received meanwhile fails the request.
+    fn confirmed(
+        &mut self,
+        motor_id: u8,
+        message: Message,
+        request: Request,
+        timeout: Duration,
+        ok: impl Fn(&MotorFeedback) -> bool,
+    ) -> Result<MotorFeedback, MotorError> {
+        self.confirm_impl(motor_id, message, request, timeout, ok, true)
+    }
+
+    fn confirmed_no_fault_check(
+        &mut self,
+        motor_id: u8,
+        message: Message,
+        request: Request,
+        timeout: Duration,
+        ok: impl Fn(&MotorFeedback) -> bool,
+    ) -> Result<MotorFeedback, MotorError> {
+        self.confirm_impl(motor_id, message, request, timeout, ok, false)
+    }
+
+    fn confirm_impl(
+        &mut self,
+        motor_id: u8,
+        message: Message,
+        request: Request,
+        timeout: Duration,
+        ok: impl Fn(&MotorFeedback) -> bool,
+        fail_on_fault: bool,
+    ) -> Result<MotorFeedback, MotorError> {
+        self.registered(motor_id)?;
+        self.poll()?;
+        let since = self.registered(motor_id)?.rx_seq();
+        self.send(motor_id, message)?;
+        let expect = Expect::new(motor_id, request, COMM_FEEDBACK);
+        let result = self.wait_for(expect, timeout, |m| {
+            if fail_on_fault {
+                if let Some(ev) = m.active_fault().filter(|e| e.seq > since) {
+                    return Some(Err(MotorError::Fault {
+                        motor: m.can_id,
+                        report: ev.report,
+                    }));
+                }
+            }
+            m.feedback_since(since).filter(|f| ok(f)).map(Ok)
+        });
+        match result {
+            Ok(r) => r,
+            Err(MotorError::Timeout { motor, request }) => {
+                match self
+                    .motors
+                    .get(&motor)
+                    .and_then(|m| m.feedback_since(since))
+                {
+                    Some(feedback) => Err(MotorError::Unconfirmed {
+                        motor,
+                        request,
+                        feedback,
+                    }),
+                    None => Err(MotorError::Timeout { motor, request }),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Operation-control mode command (communication type 1). Every field is
     /// checked first ([`MotionControl::validate`]); an invalid one fails with
     /// [`MotorError::InvalidValue`] and nothing is sent.
@@ -229,20 +414,50 @@ impl<T: CanTransport> Controller<T> {
         self.command(motor_id, Message::MotionControl(mc))
     }
 
-    /// Change a motor's CAN id; the motor state is re-keyed under the new id.
+    /// Change a motor's CAN id. The motor answers from its new id with a
+    /// device-id frame (communication type 0); only once that reply arrived
+    /// (within the response timeout) is the motor state re-keyed under the new
+    /// id. On [`MotorError::Timeout`] the state stays under the old id: check
+    /// the motor (it may or may not have changed id) and
+    /// [`add_motor`](Self::add_motor) the new id if needed.
     pub fn set_can_id(&mut self, old_can_id: u8, new_can_id: u8) -> Result<(), MotorError> {
         self.registered(old_can_id)?;
         if old_can_id != new_can_id && self.motors.contains_key(&new_can_id) {
             return Err(MotorError::IdInUse(new_can_id));
         }
-        self.send(old_can_id, Message::SetCANID(new_can_id))?;
-
-        if let Some(mut motor) = self.motors.remove(&old_can_id) {
-            motor.can_id = new_can_id;
-            self.motors.insert(new_can_id, motor);
-        }
         self.poll()?;
-        Ok(())
+        // Track the reply under a temporary entry for the new id.
+        let probe_registered = old_can_id != new_can_id;
+        if probe_registered {
+            self.motors
+                .insert(new_can_id, CybergearMotor::new(new_can_id));
+        }
+        let since = self.registered(new_can_id)?.rx_seq();
+        let sent = self.send(old_can_id, Message::SetCANID(new_can_id));
+        let reply = sent.and_then(|()| {
+            let expect = Expect::new(new_can_id, Request::SetCanId(new_can_id), COMM_DEVICE_ID);
+            self.wait_for(expect, self.response_timeout, |m| {
+                (m.rx_seq() > since).then_some(m.device_id).flatten()
+            })
+        });
+        if probe_registered {
+            self.motors.remove(&new_can_id);
+        }
+        match reply {
+            Ok(device_id) => {
+                if let Some(mut motor) = self.motors.remove(&old_can_id) {
+                    motor.can_id = new_can_id;
+                    motor.device_id = Some(device_id);
+                    self.motors.insert(new_can_id, motor);
+                }
+                Ok(())
+            }
+            Err(MotorError::Timeout { .. }) => Err(MotorError::Timeout {
+                motor: old_can_id,
+                request: Request::SetCanId(new_can_id),
+            }),
+            Err(e) => Err(e),
+        }
     }
 
     fn registered(&self, motor_id: u8) -> Result<&CybergearMotor, MotorError> {
@@ -388,6 +603,7 @@ impl<T: CanTransport> Controller<T> {
 }
 
 const COMM_DEVICE_ID: u8 = 0;
+const COMM_FEEDBACK: u8 = 2;
 const COMM_READ_PARAM: u8 = 17;
 
 /// What a waiting request expects back.
@@ -787,9 +1003,270 @@ mod tests {
         assert!(matches!(r, Err(MotorError::Timeout { .. })), "{r:?}");
     }
 
+    fn fb_mode(angle: f32, mode: ModeStatus) -> (u32, [u8; 8]) {
+        let mut f = feedback(angle);
+        f.mode = mode;
+        reply(M1, Message::MotorFeedback(f))
+    }
+
+    const T: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn enable_confirmed_returns_the_feedback_sent_after_the_enable() {
+        let (mock, mut ctrl) = setup();
+        mock.reply_on_send(id(3, HOST as u32, M1), [fb_mode(0.5, ModeStatus::Run)]);
+        let fb = ctrl.enable_motor_confirmed(M1, T).unwrap();
+        assert_eq!(fb.mode, ModeStatus::Run);
+        assert_eq!(mock.sent(), vec![(id(3, HOST as u32, M1), [0; 8])]);
+    }
+
+    #[test]
+    fn enable_confirmed_times_out_without_feedback() {
+        let (mock, mut ctrl) = setup();
+        // feedback queued *before* the Enable must not confirm it
+        let (i, d) = fb_mode(0.5, ModeStatus::Run);
+        mock.push_rx(i, d);
+        let r = ctrl.enable_motor_confirmed(M1, Duration::from_millis(5));
+        assert!(
+            matches!(
+                r,
+                Err(MotorError::Timeout {
+                    motor: M1,
+                    request: Request::Enable
+                })
+            ),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn late_confirmation_is_a_timeout() {
+        let (mock, mut ctrl) = setup();
+        mock.reply_on_send_after(
+            id(3, HOST as u32, M1),
+            [fb_mode(0.5, ModeStatus::Run)],
+            Duration::from_millis(300),
+        );
+        let r = ctrl.enable_motor_confirmed(M1, Duration::from_millis(5));
+        assert!(matches!(r, Err(MotorError::Timeout { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn enable_confirmed_skips_in_flight_reset_feedback() {
+        let (mock, mut ctrl) = setup();
+        // the reply to an earlier write (still Reset) arrives first
+        mock.reply_on_send(
+            id(3, HOST as u32, M1),
+            [
+                fb_mode(0.5, ModeStatus::Reset),
+                fb_mode(0.5, ModeStatus::Run),
+            ],
+        );
+        assert_eq!(
+            ctrl.enable_motor_confirmed(M1, T).unwrap().mode,
+            ModeStatus::Run
+        );
+    }
+
+    #[test]
+    fn enable_not_taking_effect_is_unconfirmed() {
+        let (mock, mut ctrl) = setup();
+        mock.reply_on_send(id(3, HOST as u32, M1), [fb_mode(0.5, ModeStatus::Reset)]);
+        let r = ctrl.enable_motor_confirmed(M1, Duration::from_millis(5));
+        match r {
+            Err(MotorError::Unconfirmed {
+                motor,
+                request,
+                feedback,
+            }) => {
+                assert_eq!((motor, request), (M1, Request::Enable));
+                assert_eq!(feedback.mode, ModeStatus::Reset);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn enable_confirmed_fails_on_a_fault_report() {
+        let (mock, mut ctrl) = setup();
+        mock.reply_on_send(
+            id(3, HOST as u32, M1),
+            [fault_report(M1, FaultFlags::OVERVOLTAGE.bits(), 0)],
+        );
+        let r = ctrl.enable_motor_confirmed(M1, T);
+        assert!(
+            matches!(r, Err(MotorError::Fault { motor: M1, .. })),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn disable_confirmed_requires_reset_mode() {
+        let (mock, mut ctrl) = setup();
+        mock.reply_on_send(id(4, HOST as u32, M1), [fb_mode(0.5, ModeStatus::Run)]);
+        let r = ctrl.disable_motor_confirmed(M1, Duration::from_millis(5));
+        assert!(
+            matches!(
+                r,
+                Err(MotorError::Unconfirmed {
+                    request: Request::Disable,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+        mock.reply_on_send(id(4, HOST as u32, M1), [fb_mode(0.5, ModeStatus::Reset)]);
+        assert_eq!(
+            ctrl.disable_motor_confirmed(M1, T).unwrap().mode,
+            ModeStatus::Reset
+        );
+    }
+
+    #[test]
+    fn set_zero_and_clear_fault_confirmed() {
+        let (mock, mut ctrl) = setup();
+        mock.reply_on_send(id(6, HOST as u32, M1), [fb_mode(0.0, ModeStatus::Reset)]);
+        ctrl.set_zero_position_confirmed(M1, T).unwrap();
+        assert_eq!(
+            mock.sent()[0],
+            (id(6, HOST as u32, M1), [1, 0, 0, 0, 0, 0, 0, 0])
+        );
+        let r = ctrl.set_zero_position_confirmed(M1, Duration::from_millis(5));
+        assert!(
+            matches!(
+                r,
+                Err(MotorError::Timeout {
+                    request: Request::SetZero,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+
+        let (i, d) = fault_report(M1, 1, 0);
+        mock.push_rx(i, d);
+        ctrl.poll().unwrap();
+        mock.reply_on_send(id(4, HOST as u32, M1), [fb_mode(0.0, ModeStatus::Reset)]);
+        ctrl.clear_fault_confirmed(M1, T).unwrap();
+        assert!(ctrl.active_fault(M1).is_none());
+        assert_eq!(mock.sent().last().unwrap().1, [1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn clear_fault_confirmed_fails_while_feedback_still_shows_a_fault() {
+        let (mock, mut ctrl) = setup();
+        let mut f = feedback(0.0);
+        f.mode = ModeStatus::Reset;
+        f.fault = true;
+        f.over_current = true;
+        mock.reply_on_send(
+            id(4, HOST as u32, M1),
+            [reply(M1, Message::MotorFeedback(f))],
+        );
+        let r = ctrl.clear_fault_confirmed(M1, Duration::from_millis(5));
+        assert!(
+            matches!(
+                r,
+                Err(MotorError::Unconfirmed {
+                    request: Request::ClearFault,
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn verified_write_reads_the_value_back() {
+        let (mock, mut ctrl) = setup();
+        let (ri, rd) = reply(M1, Message::ReadSingleParam(Parameter::LimitTorque(0.7)));
+        mock.reply_on_send(id(17, HOST as u32, M1), [(ri, rd)]);
+        let got = ctrl
+            .write_parameter_verified(M1, Parameter::LimitTorque(0.7), 1e-4, T)
+            .unwrap();
+        assert_eq!(got, Parameter::LimitTorque(0.7));
+        let sent = mock.sent();
+        assert_eq!(sent[0].0, id(18, HOST as u32, M1));
+        assert_eq!(sent[1].0, id(17, HOST as u32, M1));
+        assert_eq!(sent[1].1[..2], [0x0B, 0x70]);
+    }
+
+    #[test]
+    fn verified_write_reports_a_mismatch() {
+        let (mock, mut ctrl) = setup();
+        let (ri, rd) = reply(M1, Message::ReadSingleParam(Parameter::LimitTorque(12.0)));
+        mock.reply_on_send(id(17, HOST as u32, M1), [(ri, rd)]);
+        let r = ctrl.write_parameter_verified(M1, Parameter::LimitTorque(0.7), 1e-3, T);
+        match r {
+            Err(MotorError::VerifyMismatch {
+                motor,
+                written,
+                read,
+            }) => {
+                assert_eq!(motor, M1);
+                assert_eq!(written, Parameter::LimitTorque(0.7));
+                assert_eq!(read, Parameter::LimitTorque(12.0));
+            }
+            other => panic!("{other:?}"),
+        }
+        // no read-back at all
+        let r = ctrl.write_parameter_verified(
+            M1,
+            Parameter::RunMode(RunMode::Position),
+            0.0,
+            Duration::from_millis(5),
+        );
+        assert!(
+            matches!(
+                r,
+                Err(MotorError::Timeout {
+                    request: Request::ReadParameter(0x7005),
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+        // invalid values are refused before anything is sent
+        let n = mock.sent().len();
+        assert!(matches!(
+            ctrl.write_parameter_verified(M1, Parameter::LimitCur(99.0), 0.1, T),
+            Err(MotorError::InvalidValue(_))
+        ));
+        assert_eq!(mock.sent().len(), n);
+    }
+
+    #[test]
+    fn set_can_id_waits_for_the_reply_from_the_new_id() {
+        let (mock, mut ctrl) = setup();
+        ctrl.set_response_timeout(Duration::from_millis(5));
+        // no reply: not re-keyed
+        let r = ctrl.set_can_id(M1, 42);
+        assert!(
+            matches!(
+                r,
+                Err(MotorError::Timeout {
+                    motor: M1,
+                    request: Request::SetCanId(42)
+                })
+            ),
+            "{r:?}"
+        );
+        assert!(ctrl.motor(M1).is_some());
+        assert!(ctrl.motor(42).is_none());
+        // a type-0 reply from the *old* id does not count
+        mock.reply_on_send(
+            id(7, (42 << 8) | HOST as u32, M1),
+            [(id(0, M1 as u32, 0xFE), [9; 8])],
+        );
+        assert!(ctrl.set_can_id(M1, 42).is_err());
+        assert!(ctrl.motor(42).is_none());
+    }
+
     #[test]
     fn set_can_id_sends_comm_type_7_and_rekeys_the_motor() {
         let (mock, mut ctrl) = setup();
+        let uid = [1, 2, 3, 4, 5, 6, 7, 8];
+        mock.reply_on_send(id(7, (42 << 8) | HOST as u32, M1), [(id(0, 42, 0xFE), uid)]);
         ctrl.set_can_id(M1, 42).unwrap();
         assert_eq!(
             mock.sent(),
@@ -797,6 +1274,7 @@ mod tests {
         );
         assert!(ctrl.motor(M1).is_none());
         assert_eq!(ctrl.motor(42).unwrap().can_id, 42);
+        assert_eq!(ctrl.motor(42).unwrap().device_id, Some(uid));
     }
 
     #[test]

@@ -30,6 +30,24 @@ pub enum MotorError {
     /// before the motor is enabled again.
     #[error("motor {motor} reports a fault ({report})")]
     Fault { motor: u8, report: FaultReport },
+    /// The motor answered `request` with feedback (communication type 2), but
+    /// none of its feedback frames showed the expected state (e.g. still in
+    /// `Run` mode after a Disable). `feedback` is the last one received.
+    #[error("motor {motor} did not confirm {request}: feedback mode {:?}, fault {}", feedback.mode, feedback.fault)]
+    Unconfirmed {
+        motor: u8,
+        request: Request,
+        feedback: MotorFeedback,
+    },
+    /// A parameter written with
+    /// [`write_parameter_verified`](crate::Controller::write_parameter_verified)
+    /// read back with a different value.
+    #[error("motor {motor}: wrote {written:?} but read back {read:?}")]
+    VerifyMismatch {
+        motor: u8,
+        written: Parameter,
+        read: Parameter,
+    },
     /// A value is non-finite or outside the motor's range; nothing was sent.
     #[error("invalid value: {0}")]
     InvalidValue(#[from] ValueError),
@@ -42,7 +60,10 @@ impl MotorError {
     /// The motor the error is about, when there is one.
     pub fn motor_id(&self) -> Option<u8> {
         match self {
-            MotorError::Timeout { motor, .. } | MotorError::Fault { motor, .. } => Some(*motor),
+            MotorError::Timeout { motor, .. }
+            | MotorError::Fault { motor, .. }
+            | MotorError::Unconfirmed { motor, .. }
+            | MotorError::VerifyMismatch { motor, .. } => Some(*motor),
             MotorError::NoFeedback(m) | MotorError::Unregistered(m) => Some(*m),
             _ => None,
         }
@@ -246,6 +267,8 @@ pub struct CybergearMotor {
     fault_event: Option<FaultEvent>,
     /// `rx_seq` when a clear-fault was last sent.
     fault_cleared_seq: u64,
+    /// Sequence number of `feedback` (0 = none).
+    feedback_seq: u64,
 }
 
 impl CybergearMotor {
@@ -261,7 +284,13 @@ impl CybergearMotor {
             parameter_seq: HashMap::new(),
             fault_event: None,
             fault_cleared_seq: 0,
+            feedback_seq: 0,
         }
+    }
+
+    /// Last feedback if it was received after sequence number `seq`.
+    pub fn feedback_since(&self, seq: u64) -> Option<MotorFeedback> {
+        self.feedback.filter(|_| self.feedback_seq > seq)
     }
 
     /// Last fault report received (whether or not it is still active).
@@ -322,6 +351,7 @@ impl CybergearMotor {
             Message::MotorFeedback(mf) => {
                 self.feedback = Some(*mf);
                 self.last_feedback_at = Some(now);
+                self.feedback_seq = seq;
             }
             Message::ReadSingleParam(p) => {
                 self.parameters.insert(p.index(), *p);
