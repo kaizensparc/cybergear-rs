@@ -42,7 +42,10 @@ struct RxEntry {
     due: Option<Instant>,
 }
 
-#[derive(Debug, Default)]
+/// Computes replies from each sent frame (see [`MockTransport::set_responder`]).
+pub type Responder = Box<dyn FnMut(u32, &[u8; 8]) -> Vec<RawFrame> + Send>;
+
+#[derive(Default)]
 struct MockState {
     sent: Vec<RawFrame>,
     rx: VecDeque<RxEntry>,
@@ -53,6 +56,19 @@ struct MockState {
     /// `None` = error-active (the default).
     bus_state: Option<BusState>,
     stats: TransportStats,
+    responder: Option<Responder>,
+}
+
+impl std::fmt::Debug for MockState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockState")
+            .field("sent", &self.sent)
+            .field("rx", &self.rx)
+            .field("rules", &self.rules)
+            .field("bus_state", &self.bus_state)
+            .field("responder", &self.responder.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl MockState {
@@ -179,6 +195,22 @@ impl MockTransport {
         });
     }
 
+    /// Answer every successfully sent frame with the frames `responder`
+    /// returns (queued immediately, after the replies of a matching rule).
+    /// Useful to simulate a motor, e.g. answer a type-17 read with the value
+    /// last written by type 18.
+    pub fn set_responder(
+        &self,
+        responder: impl FnMut(u32, &[u8; 8]) -> Vec<RawFrame> + Send + 'static,
+    ) {
+        self.lock().responder = Some(Box::new(responder));
+    }
+
+    /// Remove the responder.
+    pub fn clear_responder(&self) {
+        self.lock().responder = None;
+    }
+
     /// Remove every reply rule.
     pub fn clear_reply_rules(&self) {
         self.lock().rules.clear();
@@ -269,6 +301,18 @@ impl CanTransport for MockTransport {
                     due,
                 }));
         }
+        let replies = state
+            .responder
+            .as_mut()
+            .map(|r| r(id, data))
+            .unwrap_or_default();
+        state
+            .rx
+            .extend(replies.into_iter().map(|(id, data)| RxEntry {
+                id,
+                data: data.to_vec(),
+                due: None,
+            }));
         Ok(())
     }
 
@@ -468,6 +512,20 @@ mod tests {
         mock.set_bus_state(BusState::ErrorPassive);
         assert_eq!(mock.bus_state(), BusState::ErrorPassive);
         assert!(mock.send(1, &[0; 8]).is_ok());
+    }
+
+    #[test]
+    fn responder_answers_every_send_from_its_payload() {
+        let mut mock = MockTransport::new();
+        // echo the payload back with id + 1
+        mock.set_responder(|id, data| vec![(id + 1, *data)]);
+        mock.send(0x10, &[3; 8]).unwrap();
+        mock.send(0x20, &[4; 8]).unwrap();
+        assert_eq!(mock.recv(T0).unwrap(), Some((0x11, [3; 8])));
+        assert_eq!(mock.recv(T0).unwrap(), Some((0x21, [4; 8])));
+        mock.clear_responder();
+        mock.send(0x30, &[5; 8]).unwrap();
+        assert_eq!(mock.recv(T0).unwrap(), None);
     }
 
     #[test]
