@@ -2,10 +2,10 @@
 
 use crate::motor::{CybergearMotor, FaultEvent, MotorError, Request};
 use crate::proto::{
-    CanFrame, Frame, Message, ModeStatus, MotionControl, MotorFeedback, Parameter, ProtoError,
-    RunMode,
+    CONFIG_INDEX_RANGE, CanFrame, ConfigValue, Frame, Message, ModeStatus, MotionControl,
+    MotorFeedback, Parameter, ProtoError, RunMode, ValueError,
 };
-use crate::transport::CanTransport;
+use crate::transport::{BusState, CanTransport, LogLimiter, TransportStats};
 use log::{debug, info, trace, warn};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -24,6 +24,23 @@ pub struct Controller<T: CanTransport> {
     response_timeout: Duration,
     /// Fault reports not yet taken by the caller (oldest first, bounded).
     fault_events: std::collections::VecDeque<FaultEvent>,
+    stats: ControllerStats,
+    unknown_log: LogLimiter,
+    foreign_log: LogLimiter,
+}
+
+/// Counters of received frames the controller ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct ControllerStats {
+    /// Frames that failed to decode.
+    pub undecodable: u64,
+    /// Motor frames from an unregistered CAN id.
+    pub from_unregistered: u64,
+    /// Commands sent by another host to one of our motors.
+    pub foreign_commands: u64,
+    /// Replies/feedback addressed to another host.
+    pub to_other_host: u64,
 }
 
 impl<T: CanTransport> Controller<T> {
@@ -42,7 +59,91 @@ impl<T: CanTransport> Controller<T> {
             motors,
             response_timeout: Self::DEFAULT_RESPONSE_TIMEOUT,
             fault_events: Default::default(),
+            stats: ControllerStats::default(),
+            unknown_log: LogLimiter::default(),
+            foreign_log: LogLimiter::default(),
         }
+    }
+
+    /// Counters of ignored frames.
+    pub fn stats(&self) -> ControllerStats {
+        self.stats
+    }
+
+    /// State of the CAN controller as reported by the transport
+    /// ([`BusState::ErrorPassive`] typically means the motor does not
+    /// acknowledge frames; [`BusState::BusOff`] means nothing gets through).
+    pub fn bus_state(&self) -> BusState {
+        self.transport.bus_state()
+    }
+
+    /// Error/drop counters of the transport.
+    pub fn transport_stats(&self) -> TransportStats {
+        self.transport.stats()
+    }
+
+    /// Write a 0x2xxx configuration register (e.g. `CAN_TIMEOUT`) with a
+    /// communication-type-18 frame (fire-and-forget). See
+    /// [`CONFIG_INDEX_RANGE`]: whether the firmware honours such a write must
+    /// be verified (read it back with
+    /// [`read_config_register`](Self::read_config_register)).
+    pub fn write_config_register(
+        &mut self,
+        motor_id: u8,
+        index: u16,
+        value: ConfigValue,
+    ) -> Result<(), MotorError> {
+        if !CONFIG_INDEX_RANGE.contains(&index) {
+            return Err(MotorError::InvalidConfigIndex(index));
+        }
+        if let ConfigValue::F32(v) = value {
+            if !v.is_finite() {
+                return Err(MotorError::InvalidValue(ValueError {
+                    name: "config register",
+                    index: Some(index),
+                    value: v,
+                    min: f32::MIN,
+                    max: f32::MAX,
+                }));
+            }
+        }
+        let v = value.to_bytes();
+        let i = index.to_le_bytes();
+        self.send_raw(motor_id, 18, [i[0], i[1], 0, 0, v[0], v[1], v[2], v[3]])?;
+        self.poll()?;
+        Ok(())
+    }
+
+    /// Read a 0x2xxx configuration register (communication type 17) and
+    /// return its raw bytes 4-7 (decode them according to the register type).
+    pub fn read_config_register(
+        &mut self,
+        motor_id: u8,
+        index: u16,
+        timeout: Duration,
+    ) -> Result<[u8; 4], MotorError> {
+        if !CONFIG_INDEX_RANGE.contains(&index) {
+            return Err(MotorError::InvalidConfigIndex(index));
+        }
+        self.registered(motor_id)?;
+        self.poll()?;
+        let since = self.registered(motor_id)?.rx_seq();
+        let i = index.to_le_bytes();
+        self.send_raw(motor_id, COMM_READ_PARAM, [i[0], i[1], 0, 0, 0, 0, 0, 0])?;
+        let expect =
+            Expect::new(motor_id, Request::ReadConfig(index), COMM_READ_PARAM).with_index(index);
+        self.wait_for(expect, timeout, |m| m.config_since(index, since))
+    }
+
+    fn send_raw(&mut self, motor_id: u8, comm_type: u8, data: [u8; 8]) -> Result<(), MotorError> {
+        self.registered(motor_id)?;
+        let frame = CanFrame {
+            ext_id: [motor_id, self.host_can_id, 0, comm_type],
+            data,
+        };
+        trace!("tx {:08X} {:02X?}", frame.id(), frame.data);
+        self.transport.send(frame.id(), &frame.data)?;
+        Ok(())
     }
 
     /// At most this many untaken fault events are kept (the oldest are dropped).
@@ -540,9 +641,13 @@ impl<T: CanTransport> Controller<T> {
     fn handle_frame(&mut self, id: u32, data: [u8; 8]) -> Result<(), Undecodable> {
         trace!("rx {id:08X} {data:02X?}");
         let can = CanFrame::from_id(id, data);
+        if self.handle_config_reply(&can) {
+            return Ok(());
+        }
         let frame: Frame = match can.try_into() {
             Ok(frame) => frame,
             Err(error) => {
+                self.stats.undecodable += 1;
                 debug!("ignoring CAN frame {id:08X}: {error}");
                 return Err(Undecodable::new(can, error));
             }
@@ -557,10 +662,36 @@ impl<T: CanTransport> Controller<T> {
             _ => true,
         };
         if !to_host {
+            self.stats.to_other_host += 1;
             trace!(
                 "ignoring {:?} from {} addressed to host {}",
                 frame.message, frame.src_id, frame.dst_id
             );
+            return Ok(());
+        }
+
+        let is_command = matches!(
+            frame.message,
+            Message::MotionControl(_)
+                | Message::EnableDevice
+                | Message::DisableDevice
+                | Message::ClearFault
+                | Message::SetMechanicalZeroPosition
+                | Message::SetCANID(_)
+                | Message::WriteSingleParam(_)
+        );
+        if is_command {
+            // A command from (another) host. Worth knowing if it targets one of our motors.
+            if self.motors.contains_key(&frame.dst_id) {
+                self.stats.foreign_commands += 1;
+                if let Some(suppressed) = self.foreign_log.ready() {
+                    warn!(
+                        "another host ({}) is commanding motor {}: {:?}; {suppressed} similar \
+                         suppressed",
+                        frame.src_id, frame.dst_id, frame.message
+                    );
+                }
+            }
             return Ok(());
         }
 
@@ -583,22 +714,33 @@ impl<T: CanTransport> Controller<T> {
                     self.fault_events.push_back(ev);
                 }
             }
-            None => match frame.message {
-                // Commands from (other) hosts: not addressed to us.
-                Message::MotionControl(_)
-                | Message::EnableDevice
-                | Message::DisableDevice
-                | Message::ClearFault
-                | Message::SetMechanicalZeroPosition
-                | Message::SetCANID(_)
-                | Message::WriteSingleParam(_) => {}
-                _ => warn!(
-                    "frame from unregistered motor {}: {:?}",
-                    frame.src_id, frame.message
-                ),
-            },
+            None => {
+                self.stats.from_unregistered += 1;
+                if let Some(suppressed) = self.unknown_log.ready() {
+                    warn!(
+                        "frame from unregistered motor {}: {:?}; {suppressed} similar suppressed",
+                        frame.src_id, frame.message
+                    );
+                }
+            }
         }
         Ok(())
+    }
+
+    /// A type-17 reply for a 0x2xxx configuration register (not a
+    /// [`Parameter`]): store its raw value. Returns whether it was one.
+    fn handle_config_reply(&mut self, can: &CanFrame) -> bool {
+        let index = u16::from_le_bytes([can.data[0], can.data[1]]);
+        if can.ext_id[3] != COMM_READ_PARAM
+            || !CONFIG_INDEX_RANGE.contains(&index)
+            || can.ext_id[0] != self.host_can_id
+        {
+            return false;
+        }
+        if let Some(motor) = self.motors.get_mut(&can.ext_id[1]) {
+            motor.process_config_reply(index, [can.data[4], can.data[5], can.data[6], can.data[7]]);
+        }
+        true
     }
 }
 
@@ -673,8 +815,8 @@ mod tests {
     use crate::proto::{
         CanFrame, Frame, Message, ModeStatus, MotionControl, MotorFeedback, Parameter, RunMode,
     };
-    use crate::transport::TransportError;
     use crate::transport::mock::MockTransport;
+    use crate::transport::{BusState, TransportError};
     use std::time::Duration;
 
     const HOST: u8 = 1;
@@ -1368,6 +1510,92 @@ mod tests {
         );
         assert!(!events[1].report.is_fault());
         ctrl.enable_motor(M1).unwrap();
+    }
+
+    #[test]
+    fn ignored_frames_are_counted() {
+        let (mock, mut ctrl) = setup();
+        for _ in 0..3 {
+            let (i, d) = reply(99, Message::MotorFeedback(feedback(0.0)));
+            mock.push_rx(i, d);
+        }
+        mock.push_rx(30 << 24, [0; 8]);
+        // another host commanding our motor
+        mock.push_rx(id(3, 0x33, M1), [0; 8]);
+        // feedback for another host
+        let c: CanFrame = Frame {
+            src_id: M1,
+            dst_id: 0x33,
+            message: Message::MotorFeedback(feedback(0.0)),
+        }
+        .into();
+        mock.push_rx(c.id(), c.data);
+        assert_eq!(ctrl.poll().unwrap(), 6);
+        let st = ctrl.stats();
+        assert_eq!(st.from_unregistered, 3);
+        assert_eq!(st.undecodable, 1);
+        assert_eq!(st.foreign_commands, 1);
+        assert_eq!(st.to_other_host, 1);
+    }
+
+    #[test]
+    fn bus_state_comes_from_the_transport() {
+        let (mock, ctrl) = setup();
+        assert_eq!(ctrl.bus_state(), BusState::ErrorActive);
+        mock.set_bus_state(BusState::ErrorPassive);
+        assert_eq!(ctrl.bus_state(), BusState::ErrorPassive);
+    }
+
+    #[test]
+    fn config_register_write_uses_type_18_layout() {
+        let (mock, mut ctrl) = setup();
+        ctrl.write_config_register(M1, 0x200C, ConfigValue::U32(4000))
+            .unwrap();
+        let v = 4000u32.to_le_bytes();
+        assert_eq!(
+            mock.sent(),
+            vec![(
+                id(18, HOST as u32, M1),
+                [0x0C, 0x20, 0, 0, v[0], v[1], v[2], v[3]]
+            )]
+        );
+        // only 0x2000..=0x2FFF, finite floats
+        assert!(matches!(
+            ctrl.write_config_register(M1, 0x7016, ConfigValue::U32(1)),
+            Err(MotorError::InvalidConfigIndex(0x7016))
+        ));
+        assert!(matches!(
+            ctrl.write_config_register(M1, 0x2007, ConfigValue::F32(f32::NAN)),
+            Err(MotorError::InvalidValue(_))
+        ));
+        assert_eq!(mock.sent().len(), 1);
+    }
+
+    #[test]
+    fn config_register_read_returns_the_raw_value() {
+        let (mock, mut ctrl) = setup();
+        let v = 20000u32.to_le_bytes();
+        mock.reply_on_send(
+            id(17, HOST as u32, M1),
+            [(
+                id(17, M1 as u32, HOST),
+                [0x0C, 0x20, 0, 0, v[0], v[1], v[2], v[3]],
+            )],
+        );
+        let raw = ctrl.read_config_register(M1, 0x200C, T).unwrap();
+        assert_eq!(u32::from_le_bytes(raw), 20000);
+        assert_eq!(mock.sent()[0].1[..2], [0x0C, 0x20]);
+        let r = ctrl.read_config_register(M1, 0x200C, Duration::from_millis(5));
+        assert!(
+            matches!(
+                r,
+                Err(MotorError::Timeout {
+                    request: Request::ReadConfig(0x200C),
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
     }
 
     #[test]

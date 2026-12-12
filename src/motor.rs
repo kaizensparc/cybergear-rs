@@ -48,6 +48,9 @@ pub enum MotorError {
         written: Parameter,
         read: Parameter,
     },
+    /// Not a 0x2xxx configuration register index.
+    #[error("{0:#06x} is not a configuration register (0x2000..=0x2FFF)")]
+    InvalidConfigIndex(u16),
     /// A value is non-finite or outside the motor's range; nothing was sent.
     #[error("invalid value: {0}")]
     InvalidValue(#[from] ValueError),
@@ -91,6 +94,8 @@ pub enum Request {
     ReadParameter(u16),
     /// Write a parameter (communication type 18), by index.
     WriteParameter(u16),
+    /// Read a 0x2xxx configuration register (communication type 17).
+    ReadConfig(u16),
 }
 
 impl std::fmt::Display for Request {
@@ -104,6 +109,7 @@ impl std::fmt::Display for Request {
             Request::SetCanId(id) => write!(f, "set-can-id {id} (type 7)"),
             Request::ReadParameter(i) => write!(f, "read of parameter {i:#06x} (type 17)"),
             Request::WriteParameter(i) => write!(f, "write of parameter {i:#06x} (type 18)"),
+            Request::ReadConfig(i) => write!(f, "read of config register {i:#06x} (type 17)"),
         }
     }
 }
@@ -269,6 +275,8 @@ pub struct CybergearMotor {
     fault_cleared_seq: u64,
     /// Sequence number of `feedback` (0 = none).
     feedback_seq: u64,
+    /// Raw 0x2xxx configuration register values read back, with their sequence number.
+    config: HashMap<u16, ([u8; 4], u64)>,
 }
 
 impl CybergearMotor {
@@ -285,7 +293,24 @@ impl CybergearMotor {
             fault_event: None,
             fault_cleared_seq: 0,
             feedback_seq: 0,
+            config: HashMap::new(),
         }
+    }
+
+    /// Raw value of configuration register `index` if it was received after
+    /// sequence number `seq`.
+    pub fn config_since(&self, index: u16, seq: u64) -> Option<[u8; 4]> {
+        self.config
+            .get(&index)
+            .filter(|(_, s)| *s > seq)
+            .map(|(v, _)| *v)
+    }
+
+    /// Record a configuration register read reply (communication type 17,
+    /// index 0x2xxx).
+    pub fn process_config_reply(&mut self, index: u16, raw: [u8; 4]) {
+        self.rx_seq += 1;
+        self.config.insert(index, (raw, self.rx_seq));
     }
 
     /// Last feedback if it was received after sequence number `seq`.

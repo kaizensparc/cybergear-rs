@@ -440,6 +440,40 @@ impl Parameter {
     }
 }
 
+/// Index range of the 0x2xxx configuration registers (the "parameter table"
+/// of the vendor tool: `CAN_TIMEOUT`, `limit_torque`, ...).
+///
+/// The CAN protocol section of the manual only documents single-parameter
+/// read/write (types 17/18) for the 0x70xx parameters; the vendor tool and
+/// community code use the same frame layout for 0x2xxx, but whether a given
+/// firmware accepts the write (and persists it) must be verified on hardware.
+pub const CONFIG_INDEX_RANGE: std::ops::RangeInclusive<u16> = 0x2000..=0x2FFF;
+
+/// Value of a 0x2xxx configuration register (little-endian in bytes 4-7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConfigValue {
+    U8(u8),
+    U16(u16),
+    I16(i16),
+    U32(u32),
+    F32(f32),
+}
+
+impl ConfigValue {
+    /// Bytes 4-7 of the frame.
+    pub fn to_bytes(&self) -> [u8; 4] {
+        let mut b = [0u8; 4];
+        match *self {
+            Self::U8(v) => b[0] = v,
+            Self::U16(v) => b[..2].copy_from_slice(&v.to_le_bytes()),
+            Self::I16(v) => b[..2].copy_from_slice(&v.to_le_bytes()),
+            Self::U32(v) => b.copy_from_slice(&v.to_le_bytes()),
+            Self::F32(v) => b.copy_from_slice(&v.to_le_bytes()),
+        }
+        b
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionControl {
     /// Torque control, within -12N.m and +12N.m, clamped
