@@ -27,17 +27,62 @@ the caller instead of being logged and dropped.
 - SocketCAN `DEFAULT_TX_TIMEOUT` is 2 ms (was 10 ms); `set_tx_timeout` caps at 100 ms.
 - Received frames whose DLC is not 8 are dropped (and counted) instead of
   zero-padded, on every transport.
+- `ProtoError` is `#[non_exhaustive]` and has new variants `InvalidMode` and
+  `NonFiniteValue`: exhaustive matches on it no longer compile.
+- `TransportError` has a new variant `LinkBroken` (it was already
+  `#[non_exhaustive]`).
+- `TransportStats::discarded_while_bus_off` and
+  `BusMonitor::note_discarded_while_bus_off` are gone (data frames are no
+  longer discarded while bus-off, see below).
+- `MockTransport::set_bus_state` no longer makes `send`/`recv` fail: the bus
+  state never blocks traffic, like on SocketCAN.
+
+### Changed after the second review (MCP2515 behaviour)
+
+- **The bus state never refuses a send.** With `restart-ms` the MCP2515
+  driver restarts the controller after bus-off without a "restarted" frame and
+  reports the return to error-active with an error frame that carries no class
+  bit (dropped by the error filter), so the 0.2.0 draft's sticky bus-off never
+  ended. Now frames always go to the kernel, whose write fails if the
+  controller really is still off the bus (SocketCAN maps a full TX queue while
+  bus-off to `TransportError::BusOff`). `recv` returns `BusOff` once, when it
+  reads the bus-off report; `bus_state()` stays `BusOff` until a data frame
+  is received (the controller is back on the bus), a restart / error-active
+  frame arrives, or netlink reports a better state.
+- **Netlink controller state.** `SocketCanTransport` reads `IFLA_CAN_STATE`
+  (socketcan's `netlink` feature, now enabled) every 100 ms while the state is
+  not error-active and every second otherwise. If netlink is unavailable or
+  fails, the error-frame / data-frame rules apply and it is retried after 5 s.
+  A stopped or sleeping interface reads as `BusOff`.
+- **Error-passive / error-warning decay.** Without a working netlink read,
+  they end once a data frame arrives 250 ms (`ERROR_DECAY`,
+  `set_error_decay`) after the last error frame, so a motor powered after the
+  controller went error-passive no longer leaves it latched forever.
+- `BusMonitor` gained `on_error_frame_at`, `on_data_frame`, `poll_probe`,
+  `on_probe`, `probe_due`, `set_state`, `set_error_decay`;
+  `TransportStats::restarts` counts every bus-off recovery.
+- `disable_motor_confirmed`, `clear_fault` and `clear_fault_confirmed` send
+  their stop frame even when draining the receive queue first fails (e.g. it
+  reads the bus-off report); the drain error is returned after the send. An
+  Enable is still not sent after a failed drain.
+- USB dongle: a frame only partly written is no longer completed with zero
+  filler (which could form a valid frame with the right id and zeroed data,
+  e.g. `LocRef = 0`, on a dongle that ignores the trailer). The transport is
+  marked broken: every later call fails with `TransportError::LinkBroken`
+  until it is reopened (which re-sends the init command).
+- `MockTransport`: `push_rx_error` (SocketCAN error frames processed by the
+  same `BusMonitor`), `set_error_decay`, `set_probed_state` (simulated netlink
+  read); received data frames update the bus state.
 
 ### Fixed
 
 - A late reply to an earlier, timed-out `read_parameter` that was already
   queued was returned by the next read. Reads now drain pending frames first
   and only accept a reply received after the request was sent.
-- SocketCAN reported bus-off once, then carried on as if the bus worked. Bus-off
-  is now sticky: every `send`/`recv` fails with `TransportError::BusOff` until
-  the kernel reports the controller restarted. Error-passive is surfaced through
-  `bus_state()`. The socket subscribes to missing-ACK and TX-timeout errors;
-  `ENOBUFS` comes from `libc`.
+- SocketCAN reported bus-off once, then carried on as if the bus worked.
+  Bus-off and error-passive are now tracked in `bus_state()` (see "Changed
+  after the second review" for how they end). The socket subscribes to
+  missing-ACK and TX-timeout errors; `ENOBUFS` comes from `libc`.
 - Type-21 fault reports were stored but never reported. They are decoded
   (`FaultFlags`, `WarningFlags`), queued as `FaultEvent`s (`take_fault_events`)
   and block `enable_motor` until `clear_fault`.
@@ -45,9 +90,9 @@ the caller instead of being logged and dropped.
   now `MotorError::Protocol`.
 - Parameter replies carrying NaN/infinity are `ProtoError::NonFiniteValue`.
 - Replies and feedback addressed to another host are ignored.
-- The USB dongle: explicit write timeout, a partially written frame is padded
-  before the next one so the dongle's framing resyncs, end of file on the port
-  is `TransportError::Disconnected`.
+- The USB dongle: explicit write timeout, end of file on the port is
+  `TransportError::Disconnected`, a partial write breaks the link
+  (`LinkBroken`).
 
 ### Added
 
@@ -70,7 +115,7 @@ the caller instead of being logged and dropped.
 - `MockTransport`: delayed replies (`push_rx_after`, `reply_on_send_after`),
   reordering (`push_rx_front`), short frames (`push_rx_raw`), blocking
   `recv` that honours its timeout (`set_blocking_recv`), bus-state injection
-  (`set_bus_state`, sticky bus-off), and a `set_responder` closure that
+  (`set_bus_state`, `push_rx_error`, `set_probed_state`), and a `set_responder` closure that
   computes replies from each sent frame (to simulate a motor).
 - `CanUsbConfig`, `CanUsbTransport::open_with`/`from_link`, `SerialLink`.
 

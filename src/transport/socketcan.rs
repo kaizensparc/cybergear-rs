@@ -12,9 +12,10 @@
 use super::bus::{self, BusMonitor, BusState, TransportStats};
 use super::{CanTransport, LogLimiter, TransportError, full_frame_data};
 use log::{info, warn};
+use socketcan::nl::CanState;
 use socketcan::{
-    CanDataFrame, CanFilter, CanFrame, CanSocket, EmbeddedFrame, ExtendedId, Frame, Socket,
-    SocketOptions,
+    CanDataFrame, CanFilter, CanFrame, CanInterface, CanSocket, EmbeddedFrame, ExtendedId, Frame,
+    Socket, SocketOptions,
 };
 use std::io;
 use std::time::{Duration, Instant};
@@ -29,20 +30,38 @@ const CAN_RTR_FLAG: u32 = 0x4000_0000;
 /// Only extended data frames with 8 data bytes are delivered (kernel filter
 /// plus a DLC check; shorter frames are dropped and counted).
 ///
-/// Error frames (controller state, bus-off, restart, missing ACK, TX timeout)
-/// update [`bus_state`](CanTransport::bus_state) and the
-/// [`stats`](CanTransport::stats). Bus-off is **sticky**: once reported, every
-/// `send` and `recv` fails with [`TransportError::BusOff`] until the kernel
-/// reports that the controller restarted (configure `restart-ms`, or run
-/// `ip link set can0 type can restart`). Error-passive is reported by
-/// `bus_state()` (and logged); frames still flow.
+/// [`bus_state`](CanTransport::bus_state) and the [`stats`](CanTransport::stats)
+/// come from error frames (controller state, bus-off, restart, missing ACK,
+/// TX timeout), from received data frames, and from the controller state read
+/// over netlink (`IFLA_CAN_STATE`, rate-limited: every 100 ms while not
+/// error-active, every second otherwise). See [`BusMonitor`] for the rules.
+///
+/// The cached state never blocks a send or a receive: frames always go to the
+/// kernel, which fails the write if the controller really cannot send. `recv`
+/// returns [`TransportError::BusOff`] once, when the bus-off error frame is
+/// read; after that, check `bus_state()`. With `restart-ms` the MCP2515
+/// driver restarts the controller without telling (no "restarted" frame, no
+/// error-active report): bus-off ends when a data frame arrives or netlink
+/// reports a better state.
 #[derive(Debug)]
 pub struct SocketCanTransport {
     socket: CanSocket,
     ifname: String,
+    /// Netlink handle to read the controller state (`None`: unavailable).
+    iface: Option<CanInterface>,
     tx_timeout: Duration,
     monitor: BusMonitor,
     drop_log: LogLimiter,
+}
+
+fn map_can_state(s: CanState) -> BusState {
+    match s {
+        CanState::ErrorActive => BusState::ErrorActive,
+        CanState::ErrorWarning => BusState::ErrorWarning,
+        CanState::ErrorPassive => BusState::ErrorPassive,
+        // stopped or sleeping: nothing gets through either
+        CanState::BusOff | CanState::Stopped | CanState::Sleeping => BusState::BusOff,
+    }
 }
 
 impl SocketCanTransport {
@@ -56,16 +75,28 @@ impl SocketCanTransport {
         // Accept extended data frames only (EFF set, RTR clear).
         socket.set_filters(&[CanFilter::new(CAN_EFF_FLAG, CAN_EFF_FLAG | CAN_RTR_FLAG)])?;
         socket.set_error_filter(bus::ERROR_FILTER)?;
+        let iface = match CanInterface::open(ifname) {
+            Ok(i) => Some(i),
+            Err(e) => {
+                warn!(
+                    "{ifname}: netlink unavailable ({e}); the controller state comes from \
+                     error and data frames only"
+                );
+                None
+            }
+        };
         info!("SocketCAN interface {ifname} open");
-        Ok(Self {
+        let mut t = Self {
             socket,
             ifname: ifname.to_owned(),
+            iface,
             tx_timeout: Self::DEFAULT_TX_TIMEOUT,
-            // The interface is up; a bus-off that happened before we opened
-            // the socket is not reported to us.
+            // The interface is up; the first netlink read corrects this.
             monitor: BusMonitor::new(BusState::ErrorActive),
             drop_log: LogLimiter::default(),
-        })
+        };
+        t.probe();
+        Ok(t)
     }
 
     pub fn ifname(&self) -> &str {
@@ -83,50 +114,62 @@ impl SocketCanTransport {
         self.tx_timeout
     }
 
+    /// Quiet period after the last error frame before received data frames
+    /// end error-warning / error-passive when netlink is unavailable (default
+    /// [`bus::ERROR_DECAY`]).
+    pub fn set_error_decay(&mut self, decay: Duration) {
+        self.monitor.set_error_decay(decay);
+    }
+
     /// The underlying socket.
     pub fn socket(&self) -> &CanSocket {
         &self.socket
     }
 
-    /// While bus-off, read everything queued (without blocking) looking for
-    /// the restart; data frames read meanwhile are stale and discarded.
-    fn check_restart(&mut self) -> Result<(), TransportError> {
-        while self.monitor.is_bus_off() {
-            match self.socket.read_frame() {
-                Ok(CanFrame::Error(e)) => {
-                    self.monitor.on_error_frame(e.error_bits(), e.data());
-                }
-                Ok(_) => self.monitor.note_discarded_while_bus_off(),
-                Err(e) if is_would_block(&e) => return Err(TransportError::BusOff),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
+    /// Read the controller state over netlink if it is due (rate-limited).
+    fn probe(&mut self) {
+        let Some(iface) = &self.iface else { return };
+        self.monitor.poll_probe(Instant::now(), || {
+            iface
+                .state()
+                .map(|s| s.map(map_can_state))
+                .map_err(|e| io::Error::other(e.to_string()))
+        });
     }
 
     /// Classify a received frame: `Ok(Some)` for extended 8-byte data frames,
-    /// `Ok(None)` for frames to ignore, `Err(BusOff)` on bus-off.
+    /// `Ok(None)` for frames to ignore, `Err(BusOff)` when this error frame
+    /// put the controller into bus-off.
     fn accept(&mut self, frame: CanFrame) -> Result<Option<(u32, [u8; 8])>, TransportError> {
         match frame {
-            CanFrame::Data(f) if f.is_extended() => match full_frame_data(f.data()) {
-                Some(data) => Ok(Some((f.raw_id(), data))),
-                None => {
-                    self.monitor.note_dropped_frame();
-                    if let Some(suppressed) = self.drop_log.ready() {
-                        warn!(
-                            "{}: dropping frame {:08X} with DLC {} (expected 8); {suppressed} \
-                             similar suppressed",
-                            self.ifname,
-                            f.raw_id(),
-                            f.data().len()
-                        );
+            CanFrame::Data(f) if f.is_extended() => {
+                self.monitor.on_data_frame(Instant::now());
+                match full_frame_data(f.data()) {
+                    Some(data) => Ok(Some((f.raw_id(), data))),
+                    None => {
+                        self.monitor.note_dropped_frame();
+                        if let Some(suppressed) = self.drop_log.ready() {
+                            warn!(
+                                "{}: dropping frame {:08X} with DLC {} (expected 8); \
+                                 {suppressed} similar suppressed",
+                                self.ifname,
+                                f.raw_id(),
+                                f.data().len()
+                            );
+                        }
+                        Ok(None)
                     }
-                    Ok(None)
                 }
-            },
-            CanFrame::Data(_) | CanFrame::Remote(_) => Ok(None),
+            }
+            CanFrame::Data(_) | CanFrame::Remote(_) => {
+                self.monitor.on_data_frame(Instant::now());
+                Ok(None)
+            }
             CanFrame::Error(e) => {
-                if self.monitor.on_error_frame(e.error_bits(), e.data()) == BusState::BusOff {
+                let was_bus_off = self.monitor.is_bus_off();
+                if self.monitor.on_error_frame(e.error_bits(), e.data()) == BusState::BusOff
+                    && !was_bus_off
+                {
                     warn!("{}: CAN bus-off", self.ifname);
                     return Err(TransportError::BusOff);
                 }
@@ -147,13 +190,20 @@ impl CanTransport for SocketCanTransport {
     fn send(&mut self, id: u32, data: &[u8; 8]) -> Result<(), TransportError> {
         let ext = ExtendedId::new(id).ok_or(TransportError::InvalidId(id))?;
         let frame = CanDataFrame::new(ext, data).ok_or(TransportError::InvalidId(id))?;
-        self.check_restart()?;
+        self.probe();
+        // Never refused on the cached state: the kernel decides.
         let socket = &self.socket;
-        bus::send_with_retry(self.tx_timeout, || socket.write_frame(&frame))
+        match bus::send_with_retry(self.tx_timeout, || socket.write_frame(&frame)) {
+            // the queue does not drain because the controller is off the bus
+            Err(TransportError::TxQueueFull) if self.monitor.is_bus_off() => {
+                Err(TransportError::BusOff)
+            }
+            r => r,
+        }
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
-        self.check_restart()?;
+        self.probe();
         let deadline = super::deadline_after(timeout);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());

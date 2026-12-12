@@ -6,7 +6,7 @@
 
 use super::{BusState, CanTransport, LogLimiter, TransportError, TransportStats};
 use crate::proto::EXTENDED_ID_MASK;
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use serial::SerialPort;
 use serial::unix::TTYPort;
 use std::collections::VecDeque;
@@ -169,8 +169,9 @@ pub struct CanUsbTransport<P: SerialLink = TTYPort> {
     port: P,
     parser: FrameParser,
     config: CanUsbConfig,
-    /// Bytes still owed to the dongle after a partially written frame.
-    pad: usize,
+    /// A frame was only partly written: every call fails with
+    /// [`TransportError::LinkBroken`] until the transport is reopened.
+    broken: bool,
 }
 
 impl<P: SerialLink> std::fmt::Debug for CanUsbTransport<P> {
@@ -178,7 +179,7 @@ impl<P: SerialLink> std::fmt::Debug for CanUsbTransport<P> {
         f.debug_struct("CanUsbTransport")
             .field("parser", &self.parser)
             .field("config", &self.config)
-            .field("pad", &self.pad)
+            .field("broken", &self.broken)
             .finish_non_exhaustive()
     }
 }
@@ -217,7 +218,7 @@ impl<P: SerialLink> CanUsbTransport<P> {
             port,
             parser: FrameParser::default(),
             config,
-            pad: 0,
+            broken: false,
         })
     }
 
@@ -248,23 +249,22 @@ impl<P: SerialLink> CanUsbTransport<P> {
 impl<P: SerialLink> CanTransport for CanUsbTransport<P> {
     fn send(&mut self, id: u32, data: &[u8; 8]) -> Result<(), TransportError> {
         let frame = encode_frame(id, data)?;
+        if self.broken {
+            return Err(TransportError::LinkBroken);
+        }
         // `recv` changes the port timeout; never write with a zero or stale one.
         self.port.set_link_timeout(self.config.write_timeout)?;
-        if self.pad > 0 {
-            // An earlier frame was cut short: complete it with filler (no
-            // header byte, wrong trailer, so the dongle discards it) so that
-            // its framing is back in sync before the next frame.
-            let filler = vec![0u8; self.pad];
-            let (n, res) = self.write_counted(&filler);
-            self.pad -= n;
-            res?;
-            debug!("canusb: resynced after a partial write");
-        }
         let (n, res) = self.write_counted(&frame);
         if let Err(e) = res {
             if n > 0 {
-                self.pad = FRAME_LEN - n;
-                warn!("canusb: frame {id:08X} only partially written ({n}/{FRAME_LEN} bytes)");
+                // Completing the cut frame (e.g. with filler) could produce a
+                // valid-looking frame with the right id and wrong data if the
+                // dongle does not check the trailer: give up on the link.
+                self.broken = true;
+                error!(
+                    "canusb: frame {id:08X} only partially written ({n}/{FRAME_LEN} bytes); \
+                     link broken, reopen the transport"
+                );
             }
             return Err(e.into());
         }
@@ -272,6 +272,9 @@ impl<P: SerialLink> CanTransport for CanUsbTransport<P> {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<(u32, [u8; 8])>, TransportError> {
+        if self.broken {
+            return Err(TransportError::LinkBroken);
+        }
         let deadline = super::deadline_after(timeout);
         let mut buf = [0u8; 64];
         loop {
@@ -487,8 +490,12 @@ mod tests {
         );
     }
 
+    // Review 2: padding a cut frame with zeros can complete a real frame
+    // (right id, zeroed data such as LocRef = 0) if the dongle does not check
+    // the trailer. A partial write breaks the transport instead: every later
+    // call fails until it is reopened (which re-sends the init command).
     #[test]
-    fn partial_write_is_padded_before_the_next_frame() {
+    fn partial_write_breaks_the_transport() {
         let mut t = transport(FakeLink {
             write_chunk: 15,
             ..FakeLink::default()
@@ -496,14 +503,37 @@ mod tests {
         t.link_mut().write_budget = Some(6);
         assert!(t.send(0x42, &[7; 8]).is_err());
         assert_eq!(t.link_mut().written.len(), 6);
-        // the link recovers: the 9 missing bytes are padded (no header byte
-        // in them), then the next frame goes out whole
+        // the link recovers, but nothing more is written on it
+        t.link_mut().write_budget = None;
+        assert!(matches!(
+            t.send(0x43, &[1; 8]),
+            Err(TransportError::LinkBroken)
+        ));
+        assert_eq!(
+            t.link_mut().written.len(),
+            6,
+            "bytes written after a cut frame"
+        );
+        t.link_mut()
+            .reads
+            .push_back(Ok(encode_frame(0x44, &[2; 8]).unwrap().to_vec()));
+        assert!(matches!(
+            t.recv(Duration::from_millis(5)),
+            Err(TransportError::LinkBroken)
+        ));
+    }
+
+    #[test]
+    fn a_write_error_before_any_byte_does_not_break_the_transport() {
+        let mut t = transport(FakeLink {
+            write_chunk: 15,
+            ..FakeLink::default()
+        });
+        t.link_mut().write_budget = Some(0);
+        assert!(t.send(0x42, &[7; 8]).is_err());
         t.link_mut().write_budget = None;
         t.send(0x43, &[1; 8]).unwrap();
-        let w = t.link_mut().written.clone();
-        assert_eq!(w.len(), 6 + 9 + 15);
-        assert!(w[6..15].iter().all(|b| *b != 0xAA));
-        assert_eq!(&w[15..], &encode_frame(0x43, &[1; 8]).unwrap());
+        assert_eq!(t.link_mut().written, encode_frame(0x43, &[1; 8]).unwrap());
     }
 
     #[test]

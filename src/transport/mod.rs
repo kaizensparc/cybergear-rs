@@ -69,8 +69,9 @@ pub enum TransportError {
     /// Underlying I/O failure (socket, serial port, ...).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    /// The CAN controller is bus-off. Sticky: every `send`/`recv` keeps
-    /// returning this until the controller reports that it restarted.
+    /// The CAN controller went bus-off (returned once, by the `recv` that
+    /// read the bus-off report), or a send failed because it still is. The
+    /// state is in [`CanTransport::bus_state`]; sends are never refused on it.
     #[error("CAN controller is bus-off")]
     BusOff,
     /// The identifier does not fit in 29 bits.
@@ -85,6 +86,11 @@ pub enum TransportError {
     /// The adapter went away (e.g. USB dongle unplugged: end of file on the port).
     #[error("CAN adapter disconnected")]
     Disconnected,
+    /// A frame was only partly written to a serial adapter: its framing can
+    /// no longer be trusted. Every later call fails with this; reopen the
+    /// transport (which re-sends the adapter's init command).
+    #[error("CAN adapter link broken by a partial write: reopen it")]
+    LinkBroken,
 }
 
 /// A CAN bus carrying 29-bit extended frames with 8 data bytes.

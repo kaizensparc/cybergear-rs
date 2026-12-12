@@ -21,7 +21,8 @@ serial = { version = "0.4.0", optional = true }
 thiserror = "2.0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-socketcan = { version = "4", optional = true, default-features = false }
+# `netlink`: read the real controller state (IFLA_CAN_STATE)
+socketcan = { version = "4", optional = true, default-features = false, features = ["netlink"] }
 
 [dev-dependencies]
 anyhow = "1.0.97"

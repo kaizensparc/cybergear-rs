@@ -171,3 +171,77 @@ fn nan_param_reply_is_rejected() {
         "{r:?}"
     );
 }
+
+// ---- Second review (2026-12-12): MCP2515 bus-off recovery, stop paths ----
+
+fn feedback(mode: cybergear_rs::proto::ModeStatus) -> (u32, [u8; 8]) {
+    use cybergear_rs::proto::MotorFeedback;
+    let f = MotorFeedback {
+        fault: false,
+        not_calibrated: false,
+        hall_encoding_failure: false,
+        magnetic_encoding_failure: false,
+        over_temperature: false,
+        over_current: false,
+        undervoltage_fault: false,
+        mode,
+        current_angle: 0.0,
+        current_angular_velocity: 0.0,
+        current_torque: 0.0,
+        current_temperature: 30.0,
+    };
+    reply(M, HOST, Message::MotorFeedback(f))
+}
+
+/// C1: on an MCP2515 with `restart-ms`, the kernel restarts the controller
+/// after bus-off without a "restarted" frame and never reports error-active
+/// again. Data frames received afterwards must end the bus-off state, and a
+/// send attempted while bus-off is latched must reach the transport (the
+/// kernel decides whether it can be sent).
+#[test]
+fn mcp2515_bus_off_recovery_without_restart_frame() {
+    use cybergear_rs::transport::bus::CAN_ERR_BUSOFF;
+    use cybergear_rs::{BusState, TransportError};
+    let mock = MockTransport::new();
+    let mut ctrl = Controller::new(mock.clone(), HOST, [M]);
+    mock.push_rx_error(CAN_ERR_BUSOFF, [0; 8]);
+    assert!(matches!(
+        ctrl.poll(),
+        Err(MotorError::Transport(TransportError::BusOff))
+    ));
+    assert_eq!(ctrl.bus_state(), BusState::BusOff);
+    // while latched, a Disable still goes out
+    ctrl.disable_motor(M).unwrap();
+    assert_eq!(mock.sent().len(), 1, "send refused on the cached bus state");
+    // the controller restarted on its own: feedback arrives
+    let (i, d) = feedback(cybergear_rs::proto::ModeStatus::Reset);
+    mock.push_rx(i, d);
+    ctrl.poll().unwrap();
+    assert_eq!(ctrl.bus_state(), BusState::ErrorActive);
+    ctrl.enable_motor(M).unwrap();
+    assert!(mock.sent().iter().any(|(id, _)| id >> 24 == 3));
+}
+
+/// Minor: if draining pending frames fails before a confirmed Disable or a
+/// clear-fault, the stop frame is still sent before the error is returned.
+#[test]
+fn stop_frames_are_sent_even_if_the_drain_fails() {
+    use cybergear_rs::TransportError;
+    let mock = MockTransport::new();
+    let mut ctrl = Controller::new(mock.clone(), HOST, [M]);
+    let t = Duration::from_millis(5);
+    let stops = |m: &MockTransport| m.sent().iter().filter(|(id, _)| id >> 24 == 4).count();
+    mock.fail_next_recv(TransportError::BusOff);
+    assert!(ctrl.disable_motor_confirmed(M, t).is_err());
+    assert_eq!(stops(&mock), 1, "no Disable frame");
+    mock.fail_next_recv(TransportError::BusOff);
+    assert!(ctrl.clear_fault_confirmed(M, t).is_err());
+    assert_eq!(stops(&mock), 2, "no clear-fault frame (confirmed)");
+    mock.fail_next_recv(TransportError::BusOff);
+    assert!(ctrl.clear_fault(M).is_err());
+    assert_eq!(stops(&mock), 3, "no clear-fault frame");
+    // an Enable is not sent after a failed drain
+    mock.fail_next_recv(TransportError::BusOff);
+    assert!(ctrl.enable_motor_confirmed(M, t).is_err());
+    assert!(!mock.sent().iter().any(|(id, _)| id >> 24 == 3));
+}

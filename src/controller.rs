@@ -169,9 +169,12 @@ impl<T: CanTransport> Controller<T> {
     /// block [`enable_motor`](Self::enable_motor); a new report does.
     pub fn clear_fault(&mut self, motor_id: u8) -> Result<(), MotorError> {
         self.registered(motor_id)?;
-        self.poll()?;
+        // A stop frame goes out even if draining fails (e.g. the bus-off
+        // report is read here); the drain error is returned afterwards.
+        let drained = self.poll();
         self.send(motor_id, Message::ClearFault)?;
         self.registered_mut(motor_id)?.mark_fault_cleared();
+        drained?;
         self.poll()?;
         Ok(())
     }
@@ -427,8 +430,14 @@ impl<T: CanTransport> Controller<T> {
         timeout: Duration,
     ) -> Result<MotorFeedback, MotorError> {
         self.registered(motor_id)?;
-        self.poll()?;
+        // Reports already queued are processed before the clear mark.
+        let drained = self.poll();
         self.registered_mut(motor_id)?.mark_fault_cleared();
+        if let Err(e) = drained {
+            // the stop frame still goes out
+            self.send(motor_id, Message::ClearFault)?;
+            return Err(e);
+        }
         self.confirmed(
             motor_id,
             Message::ClearFault,
@@ -472,7 +481,16 @@ impl<T: CanTransport> Controller<T> {
         fail_on_fault: bool,
     ) -> Result<MotorFeedback, MotorError> {
         self.registered(motor_id)?;
-        self.poll()?;
+        let drained = self.poll();
+        // A Disable / clear-fault still goes out when draining fails (e.g. the
+        // bus-off report is read here): the error is returned after the send.
+        let is_stop = matches!(message, Message::DisableDevice | Message::ClearFault);
+        if let Err(e) = drained {
+            if is_stop {
+                self.send(motor_id, message)?;
+            }
+            return Err(e);
+        }
         let since = self.registered(motor_id)?.rx_seq();
         self.send(motor_id, message)?;
         let expect = Expect::new(motor_id, request, COMM_FEEDBACK);

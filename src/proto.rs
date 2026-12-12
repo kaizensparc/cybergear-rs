@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors raised while decoding a CAN frame into a CyberGear [`Frame`].
 #[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProtoError {
     #[error("unknown communication type {0}")]
     UnknownCommunicationType(u8),

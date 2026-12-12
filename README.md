@@ -73,8 +73,9 @@ Nothing is swallowed; a safety-relevant application should handle each of these:
 
 | Situation | How it is reported |
 |-----------|--------------------|
-| Bus-off | `MotorError::Transport(TransportError::BusOff)` from **every** call until the controller restarts (`restart-ms`, or `ip link set can0 type can restart`); `bus_state() == BusOff` |
-| Motor not acknowledging (unpowered / unplugged) | `bus_state() == ErrorPassive` (SocketCAN), `transport_stats().ack_errors`; feedback stops (`last_feedback_age`) |
+| Bus-off | `MotorError::Transport(TransportError::BusOff)` **once**, from the call that reads the bus-off report; then `bus_state() == BusOff` until a data frame is received or netlink reports a better state (see below). Sends are never refused on this cached state: the kernel fails the write if the controller is still off the bus |
+| Motor not acknowledging (unpowered / unplugged) | `bus_state() == ErrorPassive` (SocketCAN), `transport_stats().ack_errors`; feedback stops (`last_feedback_age`). Ends when netlink reports error-active, or (without netlink) when data frames arrive 250 ms after the last error frame |
+| USB dongle partial write | `TransportError::LinkBroken` from every call: reopen the transport |
 | Motor fault report (type 21) | `take_fault_events()` (`FaultFlags`: over-/undervoltage, over-current, driver chip, …); `enable_motor*` fail with `MotorError::Fault` until `clear_fault` |
 | No answer | `MotorError::Timeout { motor, request }` |
 | Undecodable answer | `MotorError::Protocol(_)` |
@@ -137,6 +138,15 @@ sudo ip link set can0 txqueuelen 1000
 ip -details -statistics link show can0
 ```
 
+With `restart-ms` the MCP2515 driver (`mcp251x`) restarts the controller after
+bus-off **without** a "restarted" error frame, and its return to error-active
+carries no error class (so error frames never announce it). `bus_state()`
+therefore also reads the controller state over netlink (`IFLA_CAN_STATE`,
+every 100 ms while degraded, every second otherwise; unprivileged) and treats
+a data frame received after bus-off as proof of recovery. Without netlink,
+error-passive / error-warning end once data frames arrive 250 ms after the
+last error frame (`set_error_decay`).
+
 Debug with `can-utils`: `candump -x can0` (CyberGear uses extended ids, e.g.
 `0300017F` = enable motor 127 from host 1).
 
@@ -171,7 +181,9 @@ The Waveshare USB-CAN-A dongle (2 Mbaud serial, `/dev/ttyUSB0`) is still
 supported behind the `canusb` feature, but proved unreliable; SocketCAN is the
 recommended transport. It hides controller errors (`bus_state()` is `Unknown`),
 so rely on feedback timeouts. `CanUsbConfig` sets the write timeout (10 ms) and
-automatic retransmission (on by default; the 0.1 code turned it off).
+automatic retransmission (on by default; the 0.1 code turned it off). A frame
+only partly written (write timeout mid-frame) breaks the link: every call then
+fails with `TransportError::LinkBroken` until the transport is reopened.
 
 ## Configuration registers
 

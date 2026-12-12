@@ -16,7 +16,7 @@
 //! assert_eq!(bus.recv(Duration::ZERO).unwrap(), Some((0x0280_7F01, [0; 8])));
 //! ```
 
-use super::{BusState, CanTransport, TransportError, TransportStats, full_frame_data};
+use super::{BusMonitor, BusState, CanTransport, TransportError, TransportStats, full_frame_data};
 use crate::proto::{CanFrame, EXTENDED_ID_MASK};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -40,12 +40,13 @@ struct RxEntry {
     data: Vec<u8>,
     /// Not delivered before this instant (`None` = immediately).
     due: Option<Instant>,
+    /// A SocketCAN error frame (`id` = its error class bits).
+    error: bool,
 }
 
 /// Computes replies from each sent frame (see [`MockTransport::set_responder`]).
 pub type Responder = Box<dyn FnMut(u32, &[u8; 8]) -> Vec<RawFrame> + Send>;
 
-#[derive(Default)]
 struct MockState {
     sent: Vec<RawFrame>,
     rx: VecDeque<RxEntry>,
@@ -53,10 +54,27 @@ struct MockState {
     send_errors: VecDeque<TransportError>,
     recv_errors: VecDeque<TransportError>,
     blocking: bool,
-    /// `None` = error-active (the default).
-    bus_state: Option<BusState>,
-    stats: TransportStats,
+    /// Controller state, driven like the SocketCAN transport's.
+    monitor: BusMonitor,
+    /// Simulated netlink state read (`None`: unavailable).
+    probed: Option<BusState>,
     responder: Option<Responder>,
+}
+
+impl Default for MockState {
+    fn default() -> Self {
+        Self {
+            sent: Vec::new(),
+            rx: VecDeque::new(),
+            rules: Vec::new(),
+            send_errors: VecDeque::new(),
+            recv_errors: VecDeque::new(),
+            blocking: false,
+            monitor: BusMonitor::new(BusState::ErrorActive),
+            probed: None,
+            responder: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for MockState {
@@ -65,7 +83,8 @@ impl std::fmt::Debug for MockState {
             .field("sent", &self.sent)
             .field("rx", &self.rx)
             .field("rules", &self.rules)
-            .field("bus_state", &self.bus_state)
+            .field("monitor", &self.monitor)
+            .field("probed", &self.probed)
             .field("responder", &self.responder.is_some())
             .finish_non_exhaustive()
     }
@@ -86,8 +105,11 @@ impl MockState {
         self.rx.iter().filter_map(|e| e.due).min()
     }
 
-    fn bus_state(&self) -> BusState {
-        self.bus_state.unwrap_or(BusState::ErrorActive)
+    /// The simulated netlink read, as the SocketCAN transport does it.
+    fn probe(&mut self, now: Instant) {
+        if let Some(s) = self.probed {
+            self.monitor.poll_probe(now, || Ok(Some(s)));
+        }
     }
 }
 
@@ -123,6 +145,7 @@ impl MockTransport {
             id,
             data: data.to_vec(),
             due: None,
+            error: false,
         });
     }
 
@@ -132,6 +155,7 @@ impl MockTransport {
             id,
             data: data.to_vec(),
             due: None,
+            error: false,
         });
     }
 
@@ -141,6 +165,7 @@ impl MockTransport {
             id,
             data: data.to_vec(),
             due: Some(super::deadline_after(delay)),
+            error: false,
         });
     }
 
@@ -232,15 +257,40 @@ impl MockTransport {
         self.lock().blocking = blocking;
     }
 
-    /// Simulate a controller state change. [`BusState::BusOff`] is sticky:
-    /// every `send`/`recv` fails with [`TransportError::BusOff`] until the
-    /// state is set to something else (the controller restarted).
+    /// Set the controller state directly (counted like a real change). Like
+    /// on SocketCAN, the state never blocks `send`/`recv`; it changes with
+    /// error frames ([`push_rx_error`](Self::push_rx_error)), received data
+    /// frames and the simulated netlink read
+    /// ([`set_probed_state`](Self::set_probed_state)). See
+    /// [`BusMonitor`](super::BusMonitor) for the rules.
     pub fn set_bus_state(&self, state: BusState) {
-        let mut s = self.lock();
-        if state == BusState::BusOff && s.bus_state() != BusState::BusOff {
-            s.stats.bus_off_events += 1;
-        }
-        s.bus_state = Some(state);
+        self.lock().monitor.set_state(state, Instant::now());
+    }
+
+    /// Queue a SocketCAN error frame (`class` = error bits of the CAN id,
+    /// `data` = payload, e.g. the controller status in `data[1]`). `recv`
+    /// processes it like the SocketCAN transport: it updates the bus state
+    /// and fails with [`TransportError::BusOff`] when it starts a bus-off.
+    pub fn push_rx_error(&self, class: u32, data: [u8; 8]) {
+        self.lock().rx.push_back(RxEntry {
+            id: class,
+            data: data.to_vec(),
+            due: None,
+            error: true,
+        });
+    }
+
+    /// Quiet period before data frames end error-passive / error-warning
+    /// (default [`ERROR_DECAY`](super::bus::ERROR_DECAY)).
+    pub fn set_error_decay(&self, decay: Duration) {
+        self.lock().monitor.set_error_decay(decay);
+    }
+
+    /// Simulate the SocketCAN transport's netlink read of the controller
+    /// state (`None`: unavailable, the default). Polled on `send`/`recv`
+    /// with the same rate limit.
+    pub fn set_probed_state(&self, state: Option<BusState>) {
+        self.lock().probed = state;
     }
 
     /// Frames sent so far.
@@ -274,9 +324,7 @@ impl CanTransport for MockTransport {
         if let Some(err) = state.send_errors.pop_front() {
             return Err(err);
         }
-        if state.bus_state() == BusState::BusOff {
-            return Err(TransportError::BusOff);
-        }
+        state.probe(Instant::now());
         if id & !EXTENDED_ID_MASK != 0 {
             return Err(TransportError::InvalidId(id));
         }
@@ -299,6 +347,7 @@ impl CanTransport for MockTransport {
                     id,
                     data: data.to_vec(),
                     due,
+                    error: false,
                 }));
         }
         let replies = state
@@ -312,6 +361,7 @@ impl CanTransport for MockTransport {
                 id,
                 data: data.to_vec(),
                 due: None,
+                error: false,
             }));
         Ok(())
     }
@@ -324,14 +374,21 @@ impl CanTransport for MockTransport {
                 if let Some(err) = state.recv_errors.pop_front() {
                     return Err(err);
                 }
-                if state.bus_state() == BusState::BusOff {
-                    return Err(TransportError::BusOff);
-                }
                 let now = Instant::now();
+                state.probe(now);
                 while let Some(e) = state.pop_due(now) {
+                    if e.error {
+                        let was_bus_off = state.monitor.is_bus_off();
+                        let s = state.monitor.on_error_frame_at(e.id, &e.data, now);
+                        if s == BusState::BusOff && !was_bus_off {
+                            return Err(TransportError::BusOff);
+                        }
+                        continue;
+                    }
+                    state.monitor.on_data_frame(now);
                     match full_frame_data(&e.data) {
                         Some(data) => return Ok(Some((e.id, data))),
-                        None => state.stats.dropped_frames += 1,
+                        None => state.monitor.note_dropped_frame(),
                     }
                 }
                 if now >= deadline {
@@ -351,11 +408,11 @@ impl CanTransport for MockTransport {
     }
 
     fn bus_state(&self) -> BusState {
-        self.lock().bus_state()
+        self.lock().monitor.state()
     }
 
     fn stats(&self) -> TransportStats {
-        self.lock().stats
+        self.lock().monitor.stats()
     }
 }
 
@@ -494,24 +551,59 @@ mod tests {
         assert_eq!(mock.stats().dropped_frames, 1);
     }
 
+    // C1: the cached bus state never refuses a send: the frame reaches the
+    // transport (on SocketCAN the kernel's write fails if the controller
+    // really is still bus-off).
     #[test]
-    fn injected_bus_off_is_sticky_until_recovered() {
+    fn a_latched_bus_off_does_not_block_sends() {
         let mut mock = MockTransport::new();
         assert_eq!(mock.bus_state(), BusState::ErrorActive);
         mock.set_bus_state(BusState::BusOff);
+        assert!(mock.send(1, &[0; 8]).is_ok());
+        assert_eq!(mock.sent(), vec![(1, [0; 8])]);
+        assert_eq!(mock.bus_state(), BusState::BusOff);
+        // a received data frame ends it (the controller is back on the bus)
+        mock.push_rx(2, [2; 8]);
+        assert_eq!(mock.recv(T0).unwrap(), Some((2, [2; 8])));
+        assert_eq!(mock.bus_state(), BusState::ErrorActive);
+    }
+
+    // C1: the MCP2515 sequence: a bus-off error frame (reported once by
+    // `recv`), no restart frame, then data frames.
+    #[test]
+    fn error_frames_drive_the_bus_state_like_socketcan() {
+        use crate::transport::bus::{CAN_ERR_BUSOFF, CAN_ERR_CRTL, CAN_ERR_CRTL_TX_PASSIVE};
+        let mut mock = MockTransport::new();
+        mock.push_rx_error(CAN_ERR_BUSOFF, [0; 8]);
         mock.push_rx(1, [1; 8]);
-        for _ in 0..3 {
-            assert!(matches!(mock.recv(T0), Err(TransportError::BusOff)));
-            assert!(matches!(mock.send(1, &[0; 8]), Err(TransportError::BusOff)));
-        }
-        assert!(mock.sent().is_empty());
-        mock.set_bus_state(BusState::ErrorActive);
-        assert!(mock.send(1, &[0; 8]).is_ok());
+        assert!(matches!(mock.recv(T0), Err(TransportError::BusOff)));
+        assert_eq!(mock.bus_state(), BusState::BusOff);
         assert_eq!(mock.recv(T0).unwrap(), Some((1, [1; 8])));
-        // error-passive is reported but frames still flow
-        mock.set_bus_state(BusState::ErrorPassive);
+        assert_eq!(mock.bus_state(), BusState::ErrorActive);
+        let st = mock.stats();
+        assert_eq!((st.bus_off_events, st.restarts, st.error_frames), (1, 1, 1));
+        // error-passive is not an error from recv; it decays once data flows
+        mock.set_error_decay(Duration::from_millis(20));
+        mock.push_rx_error(CAN_ERR_CRTL, [0, CAN_ERR_CRTL_TX_PASSIVE, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(mock.recv(T0).unwrap(), None);
         assert_eq!(mock.bus_state(), BusState::ErrorPassive);
-        assert!(mock.send(1, &[0; 8]).is_ok());
+        mock.push_rx(1, [1; 8]);
+        mock.recv(T0).unwrap();
+        assert_eq!(mock.bus_state(), BusState::ErrorPassive);
+        std::thread::sleep(Duration::from_millis(25));
+        mock.push_rx(1, [1; 8]);
+        mock.recv(T0).unwrap();
+        assert_eq!(mock.bus_state(), BusState::ErrorActive);
+    }
+
+    // The netlink probe of the SocketCAN transport, simulated.
+    #[test]
+    fn a_probed_state_is_authoritative() {
+        let mut mock = MockTransport::new();
+        mock.set_bus_state(BusState::BusOff);
+        mock.set_probed_state(Some(BusState::ErrorActive));
+        mock.recv(T0).unwrap();
+        assert_eq!(mock.bus_state(), BusState::ErrorActive);
     }
 
     #[test]
