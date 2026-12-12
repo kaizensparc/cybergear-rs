@@ -15,6 +15,7 @@ socketcan = ["dep:socketcan"]
 canusb = ["dep:serial"]
 
 [dependencies]
+libc = "0.2"
 log = "0.4"
 serial = { version = "0.4.0", optional = true }
 thiserror = "2.0.12"
