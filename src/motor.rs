@@ -10,9 +10,9 @@ use thiserror::Error;
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum MotorError {
-    /// No reply was received from the motor within the response timeout.
-    #[error("timeout waiting for a reply from motor {0}")]
-    Timeout(u8),
+    /// No reply to `request` was received from the motor in time.
+    #[error("timeout waiting for motor {motor} to answer {request}")]
+    Timeout { motor: u8, request: Request },
     /// No feedback frame has been received from the motor yet.
     #[error("no feedback received yet from motor {0}")]
     NoFeedback(u8),
@@ -25,9 +25,58 @@ pub enum MotorError {
     /// The CAN transport failed.
     #[error("CAN transport error: {0}")]
     Transport(#[from] TransportError),
-    /// A frame could not be decoded.
+    /// The motor answered, but its reply could not be decoded.
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtoError),
+}
+
+impl MotorError {
+    /// The motor the error is about, when there is one.
+    pub fn motor_id(&self) -> Option<u8> {
+        match self {
+            MotorError::Timeout { motor, .. } => Some(*motor),
+            MotorError::NoFeedback(m) | MotorError::Unregistered(m) => Some(*m),
+            _ => None,
+        }
+    }
+}
+
+/// A request that expects an answer from a motor (carried by
+/// [`MotorError::Timeout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Request {
+    /// Get device id (communication type 0).
+    DeviceId,
+    /// Enable (communication type 3).
+    Enable,
+    /// Stop / disable (communication type 4).
+    Disable,
+    /// Clear fault (communication type 4, `data[0] = 1`).
+    ClearFault,
+    /// Set mechanical zero (communication type 6).
+    SetZero,
+    /// Change CAN id (communication type 7) to the given id.
+    SetCanId(u8),
+    /// Read a parameter (communication type 17), by index.
+    ReadParameter(u16),
+    /// Write a parameter (communication type 18), by index.
+    WriteParameter(u16),
+}
+
+impl std::fmt::Display for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Request::DeviceId => write!(f, "get-device-id (type 0)"),
+            Request::Enable => write!(f, "enable (type 3)"),
+            Request::Disable => write!(f, "disable (type 4)"),
+            Request::ClearFault => write!(f, "clear-fault (type 4)"),
+            Request::SetZero => write!(f, "set-zero (type 6)"),
+            Request::SetCanId(id) => write!(f, "set-can-id {id} (type 7)"),
+            Request::ReadParameter(i) => write!(f, "read of parameter {i:#06x} (type 17)"),
+            Request::WriteParameter(i) => write!(f, "write of parameter {i:#06x} (type 18)"),
+        }
+    }
 }
 
 /// Fault feedback (communication type 21) reported by a motor.

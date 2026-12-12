@@ -1,7 +1,9 @@
 //! High-level controller for one or more CyberGear motors on a CAN bus.
 
-use crate::motor::{CybergearMotor, MotorError};
-use crate::proto::{CanFrame, Frame, Message, MotionControl, MotorFeedback, Parameter, RunMode};
+use crate::motor::{CybergearMotor, MotorError, Request};
+use crate::proto::{
+    CanFrame, Frame, Message, MotionControl, MotorFeedback, Parameter, ProtoError, RunMode,
+};
 use crate::transport::CanTransport;
 use log::{debug, trace, warn};
 use std::collections::HashMap;
@@ -90,7 +92,8 @@ impl<T: CanTransport> Controller<T> {
     pub fn poll(&mut self) -> Result<usize, MotorError> {
         let mut count = 0;
         while let Some((id, data)) = self.transport.recv(Duration::ZERO)? {
-            self.handle_frame(id, data);
+            // Undecodable frames are logged (debug) and counted.
+            let _ = self.handle_frame(id, data);
             count += 1;
         }
         Ok(count)
@@ -115,7 +118,8 @@ impl<T: CanTransport> Controller<T> {
             return Ok(did);
         }
         self.send(motor_id, Message::DeviceID([0; 8]))?;
-        self.wait_for(motor_id, |m| m.device_id)
+        let expect = Expect::new(motor_id, Request::DeviceId, COMM_DEVICE_ID);
+        self.wait_for(expect, self.response_timeout, |m| m.device_id)
     }
 
     pub fn enable_motor(&mut self, motor_id: u8) -> Result<(), MotorError> {
@@ -153,7 +157,11 @@ impl<T: CanTransport> Controller<T> {
         self.poll()?;
         let since = self.registered(motor_id)?.rx_seq();
         self.send(motor_id, Message::ReadSingleParam(param))?;
-        self.wait_for(motor_id, |m| m.parameter_since(index, since))
+        let expect =
+            Expect::new(motor_id, Request::ReadParameter(index), COMM_READ_PARAM).with_index(index);
+        self.wait_for(expect, self.response_timeout, |m| {
+            m.parameter_since(index, since)
+        })
     }
 
     pub fn write_parameter(&mut self, motor_id: u8, param: Parameter) -> Result<(), MotorError> {
@@ -213,41 +221,59 @@ impl<T: CanTransport> Controller<T> {
         Ok(())
     }
 
-    /// Process incoming frames until `extract` yields a value or the response timeout expires.
+    /// Process incoming frames until `extract` yields a value or `timeout` expires.
+    ///
+    /// Returns [`MotorError::Protocol`] as soon as a frame of the expected
+    /// type from the expected motor (and for the expected parameter index)
+    /// fails to decode, and [`MotorError::Timeout`] if nothing usable arrived.
     fn wait_for<R>(
         &mut self,
-        motor_id: u8,
+        expect: Expect,
+        timeout: Duration,
         extract: impl Fn(&CybergearMotor) -> Option<R>,
     ) -> Result<R, MotorError> {
-        let deadline = crate::transport::deadline_after(self.response_timeout);
+        let deadline = crate::transport::deadline_after(timeout);
+        let timed_out = || MotorError::Timeout {
+            motor: expect.motor,
+            request: expect.request,
+        };
         loop {
-            if let Some(value) = self.motors.get(&motor_id).and_then(&extract) {
+            if let Some(value) = self.motors.get(&expect.motor).and_then(&extract) {
                 return Ok(value);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             match self.transport.recv(remaining)? {
-                Some((id, data)) => self.handle_frame(id, data),
-                None if remaining.is_zero() => return Err(MotorError::Timeout(motor_id)),
+                Some((id, data)) => {
+                    if let Err(bad) = self.handle_frame(id, data) {
+                        if expect.matches(&bad) {
+                            return Err(MotorError::Protocol(bad.error));
+                        }
+                    }
+                }
+                None if remaining.is_zero() => return Err(timed_out()),
                 // Transport returned early; retry until the deadline.
                 None => {}
             }
             if Instant::now() >= deadline {
                 return self
                     .motors
-                    .get(&motor_id)
+                    .get(&expect.motor)
                     .and_then(&extract)
-                    .ok_or(MotorError::Timeout(motor_id));
+                    .ok_or_else(timed_out);
             }
         }
     }
 
-    fn handle_frame(&mut self, id: u32, data: [u8; 8]) {
+    /// Decode and dispatch one received frame. Returns the decode error (with
+    /// what is known about the frame) when it could not be decoded.
+    fn handle_frame(&mut self, id: u32, data: [u8; 8]) -> Result<(), Undecodable> {
         trace!("rx {id:08X} {data:02X?}");
-        let frame: Frame = match CanFrame::from_id(id, data).try_into() {
+        let can = CanFrame::from_id(id, data);
+        let frame: Frame = match can.try_into() {
             Ok(frame) => frame,
-            Err(e) => {
-                debug!("ignoring CAN frame {id:08X}: {e}");
-                return;
+            Err(error) => {
+                debug!("ignoring CAN frame {id:08X}: {error}");
+                return Err(Undecodable::new(can, error));
             }
         };
 
@@ -264,7 +290,7 @@ impl<T: CanTransport> Controller<T> {
                 "ignoring {:?} from {} addressed to host {}",
                 frame.message, frame.src_id, frame.dst_id
             );
-            return;
+            return Ok(());
         }
 
         match self.motors.get_mut(&frame.src_id) {
@@ -287,13 +313,77 @@ impl<T: CanTransport> Controller<T> {
                 ),
             },
         }
+        Ok(())
+    }
+}
+
+const COMM_DEVICE_ID: u8 = 0;
+const COMM_READ_PARAM: u8 = 17;
+
+/// What a waiting request expects back.
+#[derive(Debug, Clone, Copy)]
+struct Expect {
+    motor: u8,
+    request: Request,
+    comm_type: u8,
+    index: Option<u16>,
+}
+
+impl Expect {
+    fn new(motor: u8, request: Request, comm_type: u8) -> Self {
+        Self {
+            motor,
+            request,
+            comm_type,
+            index: None,
+        }
+    }
+
+    fn with_index(mut self, index: u16) -> Self {
+        self.index = Some(index);
+        self
+    }
+
+    /// Whether an undecodable frame is (as far as one can tell) the awaited reply.
+    fn matches(&self, bad: &Undecodable) -> bool {
+        bad.comm_type == self.comm_type
+            && bad.src_id == self.motor
+            && (self.index.is_none() || bad.index == self.index)
+    }
+}
+
+/// A received frame that failed to decode.
+#[derive(Debug, Clone, Copy)]
+struct Undecodable {
+    comm_type: u8,
+    src_id: u8,
+    /// Parameter index (bytes 0-1) for parameter frames.
+    index: Option<u16>,
+    error: ProtoError,
+}
+
+impl Undecodable {
+    fn new(can: CanFrame, error: ProtoError) -> Self {
+        let comm_type = can.ext_id[3];
+        Self {
+            comm_type,
+            // Fault reports carry the motor id in bits 0-7, everything else in bits 8-15.
+            src_id: if comm_type == 21 {
+                can.ext_id[0]
+            } else {
+                can.ext_id[1]
+            },
+            index: matches!(comm_type, 17 | 18)
+                .then(|| u16::from_le_bytes([can.data[0], can.data[1]])),
+            error,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motor::MotorError;
+    use crate::motor::{MotorError, Request};
     use crate::proto::{
         CanFrame, Frame, Message, ModeStatus, MotionControl, MotorFeedback, Parameter, RunMode,
     };
@@ -517,7 +607,7 @@ mod tests {
         ctrl.set_response_timeout(Duration::from_millis(5));
         assert!(matches!(
             ctrl.get_device_id(M1),
-            Err(MotorError::Timeout(M1))
+            Err(MotorError::Timeout { motor: M1, .. })
         ));
     }
 
@@ -547,8 +637,57 @@ mod tests {
         // no new reply: must time out instead of returning the cached value
         assert!(matches!(
             ctrl.read_parameter(M2, Parameter::Vbus(0.0)),
-            Err(MotorError::Timeout(M2))
+            Err(MotorError::Timeout { motor: M2, .. })
         ));
+    }
+
+    #[test]
+    fn timeout_names_the_request() {
+        let (_mock, mut ctrl) = setup();
+        ctrl.set_response_timeout(Duration::from_millis(2));
+        match ctrl.read_parameter(M2, Parameter::Vbus(0.0)) {
+            Err(MotorError::Timeout { motor, request }) => {
+                assert_eq!(motor, M2);
+                assert_eq!(request, Request::ReadParameter(0x701C));
+            }
+            other => panic!("{other:?}"),
+        }
+        match ctrl.get_device_id(M1) {
+            Err(MotorError::Timeout { motor, request }) => {
+                assert_eq!((motor, request), (M1, Request::DeviceId));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn undecodable_frames_from_others_do_not_end_the_wait() {
+        let (mock, mut ctrl) = setup();
+        ctrl.set_response_timeout(Duration::from_millis(5));
+        let bad_mode = [0x05, 0x70, 0, 0, 7, 0, 0, 0];
+        // same type from the other motor, and an undecodable type from ours
+        mock.reply_on_send(
+            id(17, HOST as u32, M2),
+            [
+                (id(17, M1 as u32, HOST), bad_mode),
+                (id(30, M2 as u32, HOST), [0; 8]),
+            ],
+        );
+        let r = ctrl.read_parameter(M2, Parameter::RunMode(RunMode::Position));
+        assert!(matches!(r, Err(MotorError::Timeout { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn undecodable_reply_for_another_index_is_not_ours() {
+        let (mock, mut ctrl) = setup();
+        ctrl.set_response_timeout(Duration::from_millis(5));
+        // unknown index 0x7099 from the right motor: not the reply to a 0x7005 read
+        mock.reply_on_send(
+            id(17, HOST as u32, M2),
+            [(id(17, M2 as u32, HOST), [0x99, 0x70, 0, 0, 0, 0, 0, 0])],
+        );
+        let r = ctrl.read_parameter(M2, Parameter::RunMode(RunMode::Position));
+        assert!(matches!(r, Err(MotorError::Timeout { .. })), "{r:?}");
     }
 
     #[test]

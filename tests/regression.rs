@@ -58,3 +58,20 @@ fn reply_to_other_host_is_ignored() {
     mock.reply_on_send(read_req_id(), [(i, d)]);
     assert!(ctrl.read_parameter(M, Parameter::LimitTorque(0.0)).is_err());
 }
+
+/// I6: an undecodable reply of the expected type from the expected motor is a
+/// protocol error, not a timeout.
+#[test]
+fn undecodable_reply_is_a_protocol_error() {
+    let mock = MockTransport::new();
+    let mut ctrl = Controller::new(mock.clone(), HOST, [M]);
+    ctrl.set_response_timeout(Duration::from_millis(5));
+    let id = (17u32 << 24) | (M as u32) << 8 | HOST as u32;
+    // run_mode 7 is not a valid mode
+    mock.reply_on_send(read_req_id(), [(id, [0x05, 0x70, 0, 0, 7, 0, 0, 0])]);
+    let r = ctrl.read_parameter(
+        M,
+        Parameter::RunMode(cybergear_rs::proto::RunMode::Position),
+    );
+    assert!(matches!(r, Err(MotorError::Protocol(_))), "{r:?}");
+}
