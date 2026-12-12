@@ -75,3 +75,29 @@ fn undecodable_reply_is_a_protocol_error() {
     );
     assert!(matches!(r, Err(MotorError::Protocol(_))), "{r:?}");
 }
+
+/// I3: a type-21 fault report blocks enabling.
+#[test]
+fn fault_report_blocks_enable() {
+    let mock = MockTransport::new();
+    let mut ctrl = Controller::new(mock.clone(), HOST, [M]);
+    // overvoltage (bit 3) + driver chip fault (bit 1): not representable in type-2 bits
+    let (i, d) = reply(
+        M,
+        HOST,
+        Message::ErrorReport {
+            fault: 0b1010,
+            warning: 0,
+        },
+    );
+    mock.push_rx(i, d);
+    ctrl.poll().unwrap();
+    assert!(
+        ctrl.enable_motor(M).is_err(),
+        "enabled despite a motor fault"
+    );
+    assert!(
+        !mock.sent().iter().any(|(id, _)| id >> 24 == 3),
+        "Enable frame sent"
+    );
+}

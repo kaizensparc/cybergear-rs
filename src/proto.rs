@@ -114,7 +114,11 @@ impl TryFrom<CanFrame> for Frame {
             4 => Ok(Self {
                 dst_id: frame.ext_id[0],
                 src_id: frame.ext_id[1],
-                message: Message::DisableDevice,
+                message: if frame.data[0] == 1 {
+                    Message::ClearFault
+                } else {
+                    Message::DisableDevice
+                },
             }),
             6 => Ok(Self {
                 dst_id: frame.ext_id[0],
@@ -167,6 +171,8 @@ pub enum Message {
     MotorFeedback(MotorFeedback),
     EnableDevice,
     DisableDevice,
+    /// Stop and clear a latched fault (communication type 4 with `data[0] = 1`).
+    ClearFault,
     SetMechanicalZeroPosition,
     SetCANID(u8),
     ReadSingleParam(Parameter),
@@ -185,7 +191,7 @@ impl Message {
             Message::MotionControl(_) => 1,
             Message::MotorFeedback(_) => 2,
             Message::EnableDevice => 3,
-            Message::DisableDevice => 4,
+            Message::DisableDevice | Message::ClearFault => 4,
             Message::SetMechanicalZeroPosition => 6,
             Message::SetCANID(_) => 7,
             Message::ReadSingleParam(_) => 17,
@@ -201,6 +207,7 @@ impl Message {
             Message::MotorFeedback(mf) => mf.to_can_data(),
             Message::EnableDevice => [0; 8],
             Message::DisableDevice => [0; 8],
+            Message::ClearFault => [1, 0, 0, 0, 0, 0, 0, 0],
             Message::SetMechanicalZeroPosition => [1, 0, 0, 0, 0, 0, 0, 0],
             Message::SetCANID(_) => [1, 0, 0, 0, 0, 0, 0, 0],
             Message::ReadSingleParam(rsp) => rsp.to_can_data(),
@@ -696,6 +703,18 @@ mod tests {
     }
 
     #[test]
+    fn clear_fault_is_type_4_with_data_0_set() {
+        let can: CanFrame = Frame {
+            src_id: HOST,
+            dst_id: MOTOR,
+            message: Message::ClearFault,
+        }
+        .into();
+        assert_eq!(can.id(), (4 << 24) | ((HOST as u32) << 8) | MOTOR as u32);
+        assert_eq!(can.data, [1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
     fn unknown_communication_type_is_an_error() {
         let res: Result<Frame, _> = CanFrame::from_id(30 << 24, [0; 8]).try_into();
         assert!(matches!(res, Err(ProtoError::UnknownCommunicationType(30))));
@@ -709,6 +728,7 @@ mod tests {
             Message::DeviceID([1, 2, 3, 4, 5, 6, 7, 8]),
             Message::EnableDevice,
             Message::DisableDevice,
+            Message::ClearFault,
             Message::SetMechanicalZeroPosition,
             Message::SetCANID(0x42),
             Message::ErrorReport {

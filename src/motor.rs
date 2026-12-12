@@ -25,6 +25,11 @@ pub enum MotorError {
     /// The CAN transport failed.
     #[error("CAN transport error: {0}")]
     Transport(#[from] TransportError),
+    /// The motor reported a fault (communication type 21) that was not
+    /// cleared: it must be cleared ([`clear_fault`](crate::Controller::clear_fault))
+    /// before the motor is enabled again.
+    #[error("motor {motor} reports a fault ({report})")]
+    Fault { motor: u8, report: FaultReport },
     /// The motor answered, but its reply could not be decoded.
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtoError),
@@ -34,7 +39,7 @@ impl MotorError {
     /// The motor the error is about, when there is one.
     pub fn motor_id(&self) -> Option<u8> {
         match self {
-            MotorError::Timeout { motor, .. } => Some(*motor),
+            MotorError::Timeout { motor, .. } | MotorError::Fault { motor, .. } => Some(*motor),
             MotorError::NoFeedback(m) | MotorError::Unregistered(m) => Some(*m),
             _ => None,
         }
@@ -88,6 +93,134 @@ pub struct FaultReport {
     pub warning: u32,
 }
 
+impl FaultReport {
+    /// Decoded fault bits.
+    pub fn faults(&self) -> FaultFlags {
+        FaultFlags(self.fault)
+    }
+
+    /// Decoded warning bits.
+    pub fn warnings(&self) -> WarningFlags {
+        WarningFlags(self.warning)
+    }
+
+    /// Whether any fault bit is set (warnings alone are not a fault).
+    pub fn is_fault(&self) -> bool {
+        self.fault != 0
+    }
+}
+
+impl std::fmt::Display for FaultReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "faults: {}, warnings: {}",
+            self.faults(),
+            self.warnings()
+        )
+    }
+}
+
+macro_rules! flag_set {
+    ($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $flag:ident = $bits:expr, $label:literal;)* }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+        pub struct $name(pub u32);
+
+        impl $name {
+            $($(#[$fm])* pub const $flag: Self = Self($bits);)*
+
+            /// Every named flag with its label.
+            pub const ALL: &'static [(Self, &'static str)] = &[$((Self::$flag, $label)),*];
+
+            pub const fn bits(&self) -> u32 {
+                self.0
+            }
+
+            pub const fn is_empty(&self) -> bool {
+                self.0 == 0
+            }
+
+            /// Whether *any* bit of `other` is set (`OVERLOAD` spans 8 bits).
+            pub const fn contains(&self, other: Self) -> bool {
+                self.0 & other.0 != 0
+            }
+
+            /// Labels of the flags that are set.
+            pub fn names(&self) -> Vec<&'static str> {
+                Self::ALL
+                    .iter()
+                    .filter(|(f, _)| self.contains(*f))
+                    .map(|(_, n)| *n)
+                    .collect()
+            }
+
+            /// Bits that match no named flag.
+            pub fn unknown_bits(&self) -> u32 {
+                Self::ALL.iter().fold(self.0, |acc, (f, _)| acc & !f.0)
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                if self.is_empty() {
+                    return write!(f, "none");
+                }
+                let mut names = self.names().join(", ");
+                let unknown = self.unknown_bits();
+                if unknown != 0 {
+                    if !names.is_empty() {
+                        names.push_str(", ");
+                    }
+                    names.push_str(&format!("unknown {unknown:#x}"));
+                }
+                write!(f, "{names}")
+            }
+        }
+    };
+}
+
+flag_set! {
+    /// Fault bits of a type-21 fault report (manual 4.1.10).
+    FaultFlags {
+        /// Motor over-temperature (default 80 °C).
+        OVER_TEMPERATURE = 1 << 0, "motor over-temperature";
+        /// Driver chip fault.
+        DRIVER_CHIP = 1 << 1, "driver chip fault";
+        UNDERVOLTAGE = 1 << 2, "undervoltage";
+        OVERVOLTAGE = 1 << 3, "overvoltage";
+        /// Phase B current sampling over-current.
+        PHASE_B_OVERCURRENT = 1 << 4, "phase B over-current";
+        /// Phase C current sampling over-current.
+        PHASE_C_OVERCURRENT = 1 << 5, "phase C over-current";
+        ENCODER_NOT_CALIBRATED = 1 << 7, "encoder not calibrated";
+        /// Overload fault (bits 8-15).
+        OVERLOAD = 0xFF << 8, "overload";
+        /// Phase A current sampling over-current.
+        PHASE_A_OVERCURRENT = 1 << 16, "phase A over-current";
+    }
+}
+
+flag_set! {
+    /// Warning bits of a type-21 fault report.
+    WarningFlags {
+        /// Motor over-temperature warning (default 75 °C).
+        OVER_TEMPERATURE = 1 << 0, "motor over-temperature warning";
+    }
+}
+
+/// A type-21 fault report, as received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaultEvent {
+    /// Motor that sent it.
+    pub motor: u8,
+    pub report: FaultReport,
+    /// Receive sequence number for this motor (see [`CybergearMotor::rx_seq`]).
+    pub seq: u64,
+    /// When it was received.
+    pub received_at: Instant,
+}
+
 /// Last known state of one CyberGear motor.
 #[derive(Debug, Clone)]
 pub struct CybergearMotor {
@@ -106,6 +239,10 @@ pub struct CybergearMotor {
     rx_seq: u64,
     /// Receive sequence number of each entry of `parameters`.
     parameter_seq: HashMap<u16, u64>,
+    /// Last fault report with its sequence number.
+    fault_event: Option<FaultEvent>,
+    /// `rx_seq` when a clear-fault was last sent.
+    fault_cleared_seq: u64,
 }
 
 impl CybergearMotor {
@@ -119,7 +256,27 @@ impl CybergearMotor {
             parameters: HashMap::new(),
             rx_seq: 0,
             parameter_seq: HashMap::new(),
+            fault_event: None,
+            fault_cleared_seq: 0,
         }
+    }
+
+    /// Last fault report received (whether or not it is still active).
+    pub fn last_fault_event(&self) -> Option<FaultEvent> {
+        self.fault_event
+    }
+
+    /// The last fault report, if it reports a fault and was received after
+    /// the last [`mark_fault_cleared`](Self::mark_fault_cleared).
+    pub fn active_fault(&self) -> Option<FaultEvent> {
+        self.fault_event
+            .filter(|e| e.report.is_fault() && e.seq > self.fault_cleared_seq)
+    }
+
+    /// Record that a clear-fault command was sent: reports received so far
+    /// are no longer active.
+    pub fn mark_fault_cleared(&mut self) {
+        self.fault_cleared_seq = self.rx_seq;
     }
 
     /// Receive sequence number of the last frame processed for this motor
@@ -168,13 +325,21 @@ impl CybergearMotor {
                 self.parameter_seq.insert(p.index(), seq);
             }
             Message::ErrorReport { fault, warning } => {
-                self.last_fault_report = Some(FaultReport {
+                let report = FaultReport {
                     fault: *fault,
                     warning: *warning,
+                };
+                self.last_fault_report = Some(report);
+                self.fault_event = Some(FaultEvent {
+                    motor: self.can_id,
+                    report,
+                    seq,
+                    received_at: now,
                 });
             }
             Message::EnableDevice
             | Message::DisableDevice
+            | Message::ClearFault
             | Message::SetMechanicalZeroPosition
             | Message::SetCANID(_)
             | Message::WriteSingleParam(_)

@@ -1,11 +1,11 @@
 //! High-level controller for one or more CyberGear motors on a CAN bus.
 
-use crate::motor::{CybergearMotor, MotorError, Request};
+use crate::motor::{CybergearMotor, FaultEvent, MotorError, Request};
 use crate::proto::{
     CanFrame, Frame, Message, MotionControl, MotorFeedback, Parameter, ProtoError, RunMode,
 };
 use crate::transport::CanTransport;
-use log::{debug, trace, warn};
+use log::{debug, info, trace, warn};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ pub struct Controller<T: CanTransport> {
     host_can_id: u8,
     motors: HashMap<u8, CybergearMotor>,
     response_timeout: Duration,
+    /// Fault reports not yet taken by the caller (oldest first, bounded).
+    fault_events: std::collections::VecDeque<FaultEvent>,
 }
 
 impl<T: CanTransport> Controller<T> {
@@ -38,6 +40,47 @@ impl<T: CanTransport> Controller<T> {
             host_can_id,
             motors,
             response_timeout: Self::DEFAULT_RESPONSE_TIMEOUT,
+            fault_events: Default::default(),
+        }
+    }
+
+    /// At most this many untaken fault events are kept (the oldest are dropped).
+    pub const MAX_FAULT_EVENTS: usize = 64;
+
+    /// Fault reports (communication type 21) received since the last call,
+    /// oldest first. Feed them to your safety logic: a motor fault must stop
+    /// the application. [`poll`](Self::poll) and every other method that
+    /// receives frames collect them.
+    pub fn take_fault_events(&mut self) -> Vec<FaultEvent> {
+        self.fault_events.drain(..).collect()
+    }
+
+    /// The motor's last fault report if it reports a fault and arrived after
+    /// the last [`clear_fault`](Self::clear_fault). While one is active,
+    /// [`enable_motor`](Self::enable_motor) fails with [`MotorError::Fault`].
+    pub fn active_fault(&self, motor_id: u8) -> Option<FaultEvent> {
+        self.motors.get(&motor_id)?.active_fault()
+    }
+
+    /// Stop the motor and clear its latched fault (communication type 4 with
+    /// `data[0] = 1`). Fault reports received before this call no longer
+    /// block [`enable_motor`](Self::enable_motor); a new report does.
+    pub fn clear_fault(&mut self, motor_id: u8) -> Result<(), MotorError> {
+        self.registered(motor_id)?;
+        self.poll()?;
+        self.send(motor_id, Message::ClearFault)?;
+        self.registered_mut(motor_id)?.mark_fault_cleared();
+        self.poll()?;
+        Ok(())
+    }
+
+    fn refuse_if_faulted(&self, motor_id: u8) -> Result<(), MotorError> {
+        match self.registered(motor_id)?.active_fault() {
+            Some(ev) => Err(MotorError::Fault {
+                motor: motor_id,
+                report: ev.report,
+            }),
+            None => Ok(()),
         }
     }
 
@@ -122,7 +165,13 @@ impl<T: CanTransport> Controller<T> {
         self.wait_for(expect, self.response_timeout, |m| m.device_id)
     }
 
+    /// Enable the motor (fire-and-forget). Pending frames are drained first;
+    /// fails with [`MotorError::Fault`] without sending anything while a fault
+    /// report is active (see [`active_fault`](Self::active_fault)).
     pub fn enable_motor(&mut self, motor_id: u8) -> Result<(), MotorError> {
+        self.registered(motor_id)?;
+        self.poll()?;
+        self.refuse_if_faulted(motor_id)?;
         self.command(motor_id, Message::EnableDevice)
     }
 
@@ -298,12 +347,26 @@ impl<T: CanTransport> Controller<T> {
                 if !motor.process_incoming(&frame.message) {
                     trace!("ignoring {:?} from {}", frame.message, frame.src_id);
                 }
+                if let (Message::ErrorReport { .. }, Some(ev)) =
+                    (frame.message, motor.last_fault_event())
+                {
+                    if ev.report.is_fault() {
+                        warn!("motor {}: fault report: {}", ev.motor, ev.report);
+                    } else {
+                        info!("motor {}: fault report: {}", ev.motor, ev.report);
+                    }
+                    if self.fault_events.len() >= Self::MAX_FAULT_EVENTS {
+                        self.fault_events.pop_front();
+                    }
+                    self.fault_events.push_back(ev);
+                }
             }
             None => match frame.message {
                 // Commands from (other) hosts: not addressed to us.
                 Message::MotionControl(_)
                 | Message::EnableDevice
                 | Message::DisableDevice
+                | Message::ClearFault
                 | Message::SetMechanicalZeroPosition
                 | Message::SetCANID(_)
                 | Message::WriteSingleParam(_) => {}
@@ -383,7 +446,7 @@ impl Undecodable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motor::{MotorError, Request};
+    use crate::motor::{FaultFlags, MotorError, Request, WarningFlags};
     use crate::proto::{
         CanFrame, Frame, Message, ModeStatus, MotionControl, MotorFeedback, Parameter, RunMode,
     };
@@ -710,6 +773,89 @@ mod tests {
             Err(MotorError::IdInUse(M2))
         ));
         assert!(mock.sent().is_empty());
+    }
+
+    fn fault_report(src: u8, fault: u32, warning: u32) -> (u32, [u8; 8]) {
+        reply(src, Message::ErrorReport { fault, warning })
+    }
+
+    #[test]
+    fn fault_reports_are_returned_as_events() {
+        let (mock, mut ctrl) = setup();
+        let (rid, rdata) = fault_report(M1, 0b1010, 0);
+        mock.push_rx(rid, rdata);
+        ctrl.poll().unwrap();
+        let events = ctrl.take_fault_events();
+        assert_eq!(events.len(), 1);
+        let ev = events[0];
+        assert_eq!(ev.motor, M1);
+        assert!(ev.seq > 0);
+        let faults = ev.report.faults();
+        assert!(faults.contains(FaultFlags::OVERVOLTAGE));
+        assert!(faults.contains(FaultFlags::DRIVER_CHIP));
+        assert!(!faults.contains(FaultFlags::UNDERVOLTAGE));
+        assert!(ev.report.is_fault());
+        assert!(ctrl.take_fault_events().is_empty(), "events are taken once");
+        assert_eq!(ctrl.active_fault(M1).map(|e| e.seq), Some(ev.seq));
+    }
+
+    #[test]
+    fn enable_is_refused_while_a_fault_is_active() {
+        let (mock, mut ctrl) = setup();
+        let (rid, rdata) = fault_report(M1, FaultFlags::OVERVOLTAGE.bits(), 0);
+        mock.push_rx(rid, rdata);
+        match ctrl.enable_motor(M1) {
+            Err(MotorError::Fault { motor, report }) => {
+                assert_eq!(motor, M1);
+                assert!(report.faults().contains(FaultFlags::OVERVOLTAGE));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(mock.sent().is_empty(), "Enable frame sent");
+        // the other motor is unaffected
+        ctrl.enable_motor(M2).unwrap();
+    }
+
+    #[test]
+    fn clear_fault_sends_type_4_with_data_1_and_allows_enable() {
+        let (mock, mut ctrl) = setup();
+        let (rid, rdata) = fault_report(M1, 1, 0);
+        mock.push_rx(rid, rdata);
+        ctrl.poll().unwrap();
+        ctrl.clear_fault(M1).unwrap();
+        assert_eq!(
+            mock.take_sent(),
+            vec![(id(4, HOST as u32, M1), [1, 0, 0, 0, 0, 0, 0, 0])]
+        );
+        assert!(ctrl.active_fault(M1).is_none());
+        ctrl.enable_motor(M1).unwrap();
+        // a new report after the clear blocks again
+        mock.push_rx(rid, rdata);
+        assert!(matches!(
+            ctrl.enable_motor(M1),
+            Err(MotorError::Fault { .. })
+        ));
+    }
+
+    #[test]
+    fn fault_free_report_or_warning_does_not_block_enable() {
+        let (mock, mut ctrl) = setup();
+        let (rid, rdata) = fault_report(M1, 1, 0);
+        mock.push_rx(rid, rdata);
+        // the motor reports the fault gone, with an over-temperature warning
+        let (rid, rdata) = fault_report(M1, 0, 1);
+        mock.push_rx(rid, rdata);
+        ctrl.poll().unwrap();
+        let events = ctrl.take_fault_events();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events[1]
+                .report
+                .warnings()
+                .contains(WarningFlags::OVER_TEMPERATURE)
+        );
+        assert!(!events[1].report.is_fault());
+        ctrl.enable_motor(M1).unwrap();
     }
 
     #[test]
