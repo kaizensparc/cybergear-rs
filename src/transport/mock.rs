@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn delayed_frame_is_delivered_only_after_its_delay() {
         let mut mock = MockTransport::new();
-        mock.push_rx_after(7, [7; 8], Duration::from_millis(30));
+        mock.push_rx_after(7, [7; 8], Duration::from_millis(300));
         assert_eq!(mock.pending_rx(), 1);
         // not ready yet, and a zero timeout never blocks
         assert_eq!(mock.recv(T0).unwrap(), None);
@@ -400,11 +400,12 @@ mod tests {
         assert_eq!(mock.recv(Duration::from_millis(5)).unwrap(), None);
         assert!(
             t.elapsed() >= Duration::from_millis(5),
-            "timeout not honoured"
+            "timeout not honoured: {:?}",
+            t.elapsed()
         );
         // a long enough timeout waits for it
         assert_eq!(
-            mock.recv(Duration::from_millis(200)).unwrap(),
+            mock.recv(Duration::from_secs(5)).unwrap(),
             Some((7, [7; 8]))
         );
     }

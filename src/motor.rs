@@ -53,6 +53,10 @@ pub struct CybergearMotor {
     pub last_fault_report: Option<FaultReport>,
     /// Last parameter values read back from the motor, by index.
     pub parameters: HashMap<u16, Parameter>,
+    /// Number of frames processed for this motor (receive sequence number).
+    rx_seq: u64,
+    /// Receive sequence number of each entry of `parameters`.
+    parameter_seq: HashMap<u16, u64>,
 }
 
 impl CybergearMotor {
@@ -64,7 +68,24 @@ impl CybergearMotor {
             last_feedback_at: None,
             last_fault_report: None,
             parameters: HashMap::new(),
+            rx_seq: 0,
+            parameter_seq: HashMap::new(),
         }
+    }
+
+    /// Receive sequence number of the last frame processed for this motor
+    /// (0 = none). Every processed frame increments it, so a value received
+    /// "after" a request is one whose sequence number is greater than
+    /// `rx_seq()` taken when the request was sent.
+    pub fn rx_seq(&self) -> u64 {
+        self.rx_seq
+    }
+
+    /// Value of parameter `index` if it was received after sequence number `seq`.
+    pub fn parameter_since(&self, index: u16, seq: u64) -> Option<Parameter> {
+        (*self.parameter_seq.get(&index)? > seq)
+            .then(|| self.parameter(index))
+            .flatten()
     }
 
     /// Last value read back for parameter `index`.
@@ -86,6 +107,7 @@ impl CybergearMotor {
 
     /// Same as [`process_incoming`](Self::process_incoming) with an explicit timestamp.
     pub fn process_incoming_at(&mut self, message: &Message, now: Instant) -> bool {
+        let seq = self.rx_seq + 1;
         match message {
             Message::DeviceID(di) => self.device_id = Some(*di),
             Message::MotorFeedback(mf) => {
@@ -94,6 +116,7 @@ impl CybergearMotor {
             }
             Message::ReadSingleParam(p) => {
                 self.parameters.insert(p.index(), *p);
+                self.parameter_seq.insert(p.index(), seq);
             }
             Message::ErrorReport { fault, warning } => {
                 self.last_fault_report = Some(FaultReport {
@@ -108,6 +131,7 @@ impl CybergearMotor {
             | Message::WriteSingleParam(_)
             | Message::MotionControl(_) => return false,
         };
+        self.rx_seq = seq;
         true
     }
 }

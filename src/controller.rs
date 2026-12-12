@@ -137,15 +137,23 @@ impl<T: CanTransport> Controller<T> {
 
     /// Read a parameter and wait for the reply. The value carried by `param`
     /// is ignored; only its index matters (pass e.g. `Parameter::Vbus(0.0)`).
+    ///
+    /// Pending frames are drained first, and only a reply received after the
+    /// request was sent is accepted, so a late reply to an earlier (timed-out)
+    /// read that was already queued is never returned. A late reply that is
+    /// still *on the wire* when the request goes out cannot be told apart
+    /// (CyberGear replies carry no request tag).
     pub fn read_parameter(
         &mut self,
         motor_id: u8,
         param: Parameter,
     ) -> Result<Parameter, MotorError> {
         let index = param.index();
-        self.registered_mut(motor_id)?.parameters.remove(&index);
+        self.registered(motor_id)?;
+        self.poll()?;
+        let since = self.registered(motor_id)?.rx_seq();
         self.send(motor_id, Message::ReadSingleParam(param))?;
-        self.wait_for(motor_id, |m| m.parameter(index))
+        self.wait_for(motor_id, |m| m.parameter_since(index, since))
     }
 
     pub fn write_parameter(&mut self, motor_id: u8, param: Parameter) -> Result<(), MotorError> {
@@ -242,6 +250,22 @@ impl<T: CanTransport> Controller<T> {
                 return;
             }
         };
+
+        // Replies to another host are not ours (fault reports are kept: a
+        // fault is a fault whoever the motor last talked to).
+        let to_host = match frame.message {
+            Message::MotorFeedback(_) | Message::ReadSingleParam(_) => {
+                frame.dst_id == self.host_can_id
+            }
+            _ => true,
+        };
+        if !to_host {
+            trace!(
+                "ignoring {:?} from {} addressed to host {}",
+                frame.message, frame.src_id, frame.dst_id
+            );
+            return;
+        }
 
         match self.motors.get_mut(&frame.src_id) {
             Some(motor) => {
