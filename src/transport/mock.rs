@@ -16,11 +16,11 @@
 //! assert_eq!(bus.recv(Duration::ZERO).unwrap(), Some((0x0280_7F01, [0; 8])));
 //! ```
 
-use super::{CanTransport, TransportError};
+use super::{BusState, CanTransport, TransportError, TransportStats, full_frame_data};
 use crate::proto::{CanFrame, EXTENDED_ID_MASK};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A raw `(id, data)` CAN frame.
 pub type RawFrame = (u32, [u8; 8]);
@@ -31,18 +31,55 @@ struct ReplyRule {
     mask: u32,
     replies: Vec<RawFrame>,
     repeat: bool,
+    delay: Duration,
+}
+
+#[derive(Debug, Clone)]
+struct RxEntry {
+    id: u32,
+    data: Vec<u8>,
+    /// Not delivered before this instant (`None` = immediately).
+    due: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
 struct MockState {
     sent: Vec<RawFrame>,
-    rx: VecDeque<RawFrame>,
+    rx: VecDeque<RxEntry>,
     rules: Vec<ReplyRule>,
     send_errors: VecDeque<TransportError>,
     recv_errors: VecDeque<TransportError>,
+    blocking: bool,
+    /// `None` = error-active (the default).
+    bus_state: Option<BusState>,
+    stats: TransportStats,
 }
 
-/// Scriptable in-memory [`CanTransport`]. `recv` never sleeps.
+impl MockState {
+    /// Pop the first frame that is due (frames keep their queue order; a
+    /// delayed frame does not hold back frames queued after it).
+    fn pop_due(&mut self, now: Instant) -> Option<RxEntry> {
+        let pos = self
+            .rx
+            .iter()
+            .position(|e| e.due.is_none_or(|d| d <= now))?;
+        self.rx.remove(pos)
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.rx.iter().filter_map(|e| e.due).min()
+    }
+
+    fn bus_state(&self) -> BusState {
+        self.bus_state.unwrap_or(BusState::ErrorActive)
+    }
+}
+
+/// Scriptable in-memory [`CanTransport`].
+///
+/// `recv` returns queued frames at once. It only sleeps while a *delayed*
+/// frame is pending (up to the timeout), or for the whole timeout in
+/// [blocking mode](Self::set_blocking_recv).
 #[derive(Debug, Clone, Default)]
 pub struct MockTransport {
     state: Arc<Mutex<MockState>>,
@@ -60,7 +97,35 @@ impl MockTransport {
 
     /// Queue a frame to be returned by `recv`.
     pub fn push_rx(&self, id: u32, data: [u8; 8]) {
-        self.lock().rx.push_back((id, data));
+        self.push_rx_raw(id, &data);
+    }
+
+    /// Queue a frame with an arbitrary payload length. Frames whose DLC is not
+    /// 8 are dropped by `recv` and counted, like the real transports do.
+    pub fn push_rx_raw(&self, id: u32, data: &[u8]) {
+        self.lock().rx.push_back(RxEntry {
+            id,
+            data: data.to_vec(),
+            due: None,
+        });
+    }
+
+    /// Queue a frame ahead of everything already queued (reordering).
+    pub fn push_rx_front(&self, id: u32, data: [u8; 8]) {
+        self.lock().rx.push_front(RxEntry {
+            id,
+            data: data.to_vec(),
+            due: None,
+        });
+    }
+
+    /// Queue a frame that only becomes receivable after `delay`.
+    pub fn push_rx_after(&self, id: u32, data: [u8; 8], delay: Duration) {
+        self.lock().rx.push_back(RxEntry {
+            id,
+            data: data.to_vec(),
+            due: Some(super::deadline_after(delay)),
+        });
     }
 
     /// Queue a protocol frame to be returned by `recv`.
@@ -73,6 +138,17 @@ impl MockTransport {
         self.reply_on_send_matching(id, EXTENDED_ID_MASK, replies, false);
     }
 
+    /// Like [`reply_on_send`](Self::reply_on_send), but the replies only become
+    /// receivable `delay` after the matching send.
+    pub fn reply_on_send_after(
+        &self,
+        id: u32,
+        replies: impl IntoIterator<Item = RawFrame>,
+        delay: Duration,
+    ) {
+        self.push_rule(id, EXTENDED_ID_MASK, replies, false, delay);
+    }
+
     /// When a frame with `sent_id & mask == id & mask` is sent, queue `replies`.
     /// With `repeat == false` the rule is removed after its first match.
     /// Rules are evaluated in insertion order; only the first match fires.
@@ -83,12 +159,29 @@ impl MockTransport {
         replies: impl IntoIterator<Item = RawFrame>,
         repeat: bool,
     ) {
+        self.push_rule(id, mask, replies, repeat, Duration::ZERO);
+    }
+
+    fn push_rule(
+        &self,
+        id: u32,
+        mask: u32,
+        replies: impl IntoIterator<Item = RawFrame>,
+        repeat: bool,
+        delay: Duration,
+    ) {
         self.lock().rules.push(ReplyRule {
             id,
             mask,
             replies: replies.into_iter().collect(),
             repeat,
+            delay,
         });
+    }
+
+    /// Remove every reply rule.
+    pub fn clear_reply_rules(&self) {
+        self.lock().rules.clear();
     }
 
     /// Make the next `send` fail with `err` (the frame is not recorded).
@@ -99,6 +192,23 @@ impl MockTransport {
     /// Make the next `recv` fail with `err`.
     pub fn fail_next_recv(&self, err: TransportError) {
         self.lock().recv_errors.push_back(err);
+    }
+
+    /// In blocking mode `recv` waits for its whole timeout when nothing is
+    /// due, like a real bus (default: off, `recv` returns at once).
+    pub fn set_blocking_recv(&self, blocking: bool) {
+        self.lock().blocking = blocking;
+    }
+
+    /// Simulate a controller state change. [`BusState::BusOff`] is sticky:
+    /// every `send`/`recv` fails with [`TransportError::BusOff`] until the
+    /// state is set to something else (the controller restarted).
+    pub fn set_bus_state(&self, state: BusState) {
+        let mut s = self.lock();
+        if state == BusState::BusOff && s.bus_state() != BusState::BusOff {
+            s.stats.bus_off_events += 1;
+        }
+        s.bus_state = Some(state);
     }
 
     /// Frames sent so far.
@@ -120,7 +230,7 @@ impl MockTransport {
         std::mem::take(&mut self.lock().sent)
     }
 
-    /// Number of frames waiting to be received.
+    /// Number of frames waiting to be received (including delayed ones).
     pub fn pending_rx(&self) -> usize {
         self.lock().rx.len()
     }
@@ -131,6 +241,9 @@ impl CanTransport for MockTransport {
         let mut state = self.lock();
         if let Some(err) = state.send_errors.pop_front() {
             return Err(err);
+        }
+        if state.bus_state() == BusState::BusOff {
+            return Err(TransportError::BusOff);
         }
         if id & !EXTENDED_ID_MASK != 0 {
             return Err(TransportError::InvalidId(id));
@@ -147,23 +260,65 @@ impl CanTransport for MockTransport {
             } else {
                 state.rules.remove(pos)
             };
-            state.rx.extend(rule.replies);
+            let due = (!rule.delay.is_zero()).then(|| super::deadline_after(rule.delay));
+            state
+                .rx
+                .extend(rule.replies.into_iter().map(|(id, data)| RxEntry {
+                    id,
+                    data: data.to_vec(),
+                    due,
+                }));
         }
         Ok(())
     }
 
-    fn recv(&mut self, _timeout: Duration) -> Result<Option<RawFrame>, TransportError> {
-        let mut state = self.lock();
-        if let Some(err) = state.recv_errors.pop_front() {
-            return Err(err);
+    fn recv(&mut self, timeout: Duration) -> Result<Option<RawFrame>, TransportError> {
+        let deadline = super::deadline_after(timeout);
+        loop {
+            let sleep_until = {
+                let mut state = self.lock();
+                if let Some(err) = state.recv_errors.pop_front() {
+                    return Err(err);
+                }
+                if state.bus_state() == BusState::BusOff {
+                    return Err(TransportError::BusOff);
+                }
+                let now = Instant::now();
+                while let Some(e) = state.pop_due(now) {
+                    match full_frame_data(&e.data) {
+                        Some(data) => return Ok(Some((e.id, data))),
+                        None => state.stats.dropped_frames += 1,
+                    }
+                }
+                if now >= deadline {
+                    return Ok(None);
+                }
+                match state.next_due() {
+                    Some(due) => due.min(deadline),
+                    None if state.blocking => deadline,
+                    None => return Ok(None),
+                }
+            };
+            let now = Instant::now();
+            if sleep_until > now {
+                std::thread::sleep(sleep_until - now);
+            }
         }
-        Ok(state.rx.pop_front())
+    }
+
+    fn bus_state(&self) -> BusState {
+        self.lock().bus_state()
+    }
+
+    fn stats(&self) -> TransportStats {
+        self.lock().stats
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::BusState;
     use std::time::Duration;
 
     const T0: Duration = Duration::ZERO;
@@ -231,6 +386,87 @@ mod tests {
         mock.push_rx(0x43, [0; 8]);
         assert_eq!(mock.sent(), vec![(0x42, [0; 8])]);
         assert_eq!(boxed.recv(T0).unwrap(), Some((0x43, [0; 8])));
+    }
+
+    #[test]
+    fn delayed_frame_is_delivered_only_after_its_delay() {
+        let mut mock = MockTransport::new();
+        mock.push_rx_after(7, [7; 8], Duration::from_millis(30));
+        assert_eq!(mock.pending_rx(), 1);
+        // not ready yet, and a zero timeout never blocks
+        assert_eq!(mock.recv(T0).unwrap(), None);
+        // a short timeout expires before the frame is due
+        let t = std::time::Instant::now();
+        assert_eq!(mock.recv(Duration::from_millis(5)).unwrap(), None);
+        assert!(
+            t.elapsed() >= Duration::from_millis(5),
+            "timeout not honoured"
+        );
+        // a long enough timeout waits for it
+        assert_eq!(
+            mock.recv(Duration::from_millis(200)).unwrap(),
+            Some((7, [7; 8]))
+        );
+    }
+
+    #[test]
+    fn delayed_reply_on_send() {
+        let mut mock = MockTransport::new();
+        mock.reply_on_send_after(0x10, [(0x20, [1; 8])], Duration::from_millis(20));
+        mock.send(0x10, &[0; 8]).unwrap();
+        assert_eq!(mock.recv(T0).unwrap(), None);
+        assert_eq!(
+            mock.recv(Duration::from_millis(200)).unwrap(),
+            Some((0x20, [1; 8]))
+        );
+    }
+
+    #[test]
+    fn blocking_mode_waits_for_the_full_timeout() {
+        let mut mock = MockTransport::new();
+        mock.set_blocking_recv(true);
+        let t = std::time::Instant::now();
+        assert_eq!(mock.recv(Duration::from_millis(10)).unwrap(), None);
+        assert!(t.elapsed() >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn push_front_reorders_frames() {
+        let mut mock = MockTransport::new();
+        mock.push_rx(1, [1; 8]);
+        mock.push_rx_front(2, [2; 8]);
+        assert_eq!(mock.recv(T0).unwrap(), Some((2, [2; 8])));
+        assert_eq!(mock.recv(T0).unwrap(), Some((1, [1; 8])));
+    }
+
+    #[test]
+    fn short_frames_are_dropped_and_counted() {
+        let mut mock = MockTransport::new();
+        mock.push_rx_raw(1, &[1, 2, 3]);
+        mock.push_rx_raw(2, &[2; 8]);
+        assert_eq!(mock.recv(T0).unwrap(), Some((2, [2; 8])));
+        assert_eq!(mock.recv(T0).unwrap(), None);
+        assert_eq!(mock.stats().dropped_frames, 1);
+    }
+
+    #[test]
+    fn injected_bus_off_is_sticky_until_recovered() {
+        let mut mock = MockTransport::new();
+        assert_eq!(mock.bus_state(), BusState::ErrorActive);
+        mock.set_bus_state(BusState::BusOff);
+        mock.push_rx(1, [1; 8]);
+        for _ in 0..3 {
+            assert!(matches!(mock.recv(T0), Err(TransportError::BusOff)));
+            assert!(matches!(mock.send(1, &[0; 8]), Err(TransportError::BusOff)));
+        }
+        assert!(mock.sent().is_empty());
+        mock.set_bus_state(BusState::ErrorActive);
+        assert!(mock.send(1, &[0; 8]).is_ok());
+        assert_eq!(mock.recv(T0).unwrap(), Some((1, [1; 8])));
+        // error-passive is reported but frames still flow
+        mock.set_bus_state(BusState::ErrorPassive);
+        assert_eq!(mock.bus_state(), BusState::ErrorPassive);
+        assert!(mock.send(1, &[0; 8]).is_ok());
     }
 
     #[test]
