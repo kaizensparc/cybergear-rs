@@ -17,7 +17,7 @@ pub mod mock;
 #[cfg(all(feature = "socketcan", target_os = "linux"))]
 pub mod socketcan;
 
-pub use bus::{BusMonitor, BusState, TransportStats};
+pub use bus::{BusMonitor, BusState, StateProbe, TransportStats};
 
 /// `now + timeout`, saturating instead of panicking on overflow.
 pub(crate) fn deadline_after(timeout: Duration) -> std::time::Instant {

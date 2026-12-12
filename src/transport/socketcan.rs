@@ -9,7 +9,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use super::bus::{self, BusMonitor, BusState, TransportStats};
+use super::bus::{self, BusMonitor, BusState, StateProbe, TransportStats};
 use super::{CanTransport, LogLimiter, TransportError, full_frame_data};
 use log::{info, warn};
 use socketcan::nl::CanState;
@@ -34,7 +34,9 @@ const CAN_RTR_FLAG: u32 = 0x4000_0000;
 /// come from error frames (controller state, bus-off, restart, missing ACK,
 /// TX timeout), from received data frames, and from the controller state read
 /// over netlink (`IFLA_CAN_STATE`, rate-limited: every 100 ms while not
-/// error-active, every second otherwise). See [`BusMonitor`] for the rules.
+/// error-active, every second otherwise). The netlink read runs on a
+/// background thread ([`StateProbe`], stopped on drop); `send`/`recv` only
+/// read the state it published. See [`BusMonitor`] for the rules.
 ///
 /// The cached state never blocks a send or a receive: frames always go to the
 /// kernel, which fails the write if the controller really cannot send. `recv`
@@ -47,8 +49,8 @@ const CAN_RTR_FLAG: u32 = 0x4000_0000;
 pub struct SocketCanTransport {
     socket: CanSocket,
     ifname: String,
-    /// Netlink handle to read the controller state (`None`: unavailable).
-    iface: Option<CanInterface>,
+    /// Background netlink read of the controller state (`None`: unavailable).
+    probe: Option<StateProbe>,
     tx_timeout: Duration,
     monitor: BusMonitor,
     drop_log: LogLimiter,
@@ -75,8 +77,19 @@ impl SocketCanTransport {
         // Accept extended data frames only (EFF set, RTR clear).
         socket.set_filters(&[CanFilter::new(CAN_EFF_FLAG, CAN_EFF_FLAG | CAN_RTR_FLAG)])?;
         socket.set_error_filter(bus::ERROR_FILTER)?;
-        let iface = match CanInterface::open(ifname) {
-            Ok(i) => Some(i),
+        let probe = match CanInterface::open(ifname) {
+            // The read (RTM_GETLINK, under the kernel's global RTNL lock) runs
+            // on the probe thread. socketcan's `CanInterface` opens a fresh
+            // netlink socket per query and does not expose it, so no receive
+            // timeout can be set on it: a stuck read only stalls that thread.
+            Ok(iface) => StateProbe::spawn(ifname, move || {
+                iface
+                    .state()
+                    .map(|s| s.map(map_can_state))
+                    .map_err(|e| io::Error::other(e.to_string()))
+            })
+            .map_err(|e| warn!("{ifname}: cannot start the controller state thread ({e})"))
+            .ok(),
             Err(e) => {
                 warn!(
                     "{ifname}: netlink unavailable ({e}); the controller state comes from \
@@ -86,17 +99,15 @@ impl SocketCanTransport {
             }
         };
         info!("SocketCAN interface {ifname} open");
-        let mut t = Self {
+        Ok(Self {
             socket,
             ifname: ifname.to_owned(),
-            iface,
+            probe,
             tx_timeout: Self::DEFAULT_TX_TIMEOUT,
-            // The interface is up; the first netlink read corrects this.
+            // The interface is up; the first netlink read (logged) corrects this.
             monitor: BusMonitor::new(BusState::ErrorActive),
             drop_log: LogLimiter::default(),
-        };
-        t.probe();
-        Ok(t)
+        })
     }
 
     pub fn ifname(&self) -> &str {
@@ -126,15 +137,12 @@ impl SocketCanTransport {
         &self.socket
     }
 
-    /// Read the controller state over netlink if it is due (rate-limited).
+    /// Apply the controller state last published by the probe thread (an
+    /// atomic read: never blocks, never touches netlink).
     fn probe(&mut self) {
-        let Some(iface) = &self.iface else { return };
-        self.monitor.poll_probe(Instant::now(), || {
-            iface
-                .state()
-                .map(|s| s.map(map_can_state))
-                .map_err(|e| io::Error::other(e.to_string()))
-        });
+        if let Some(p) = &mut self.probe {
+            p.apply_to(&mut self.monitor, Instant::now());
+        }
     }
 
     /// Classify a received frame: `Ok(Some)` for extended 8-byte data frames,

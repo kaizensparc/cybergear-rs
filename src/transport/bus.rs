@@ -1,8 +1,11 @@
 //! CAN controller state and error counters shared by the transports.
 
 use super::TransportError;
-use log::{info, warn};
+use log::{debug, info, warn};
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 // Linux SocketCAN error-frame classes (<linux/can/error.h>), in the CAN id.
@@ -90,6 +93,9 @@ pub struct BusMonitor {
     probed_at: Option<Instant>,
     /// Whether the last probe returned a state.
     probe_ok: bool,
+    /// Last error frame or frame-driven state change: a state read (by a
+    /// [`StateProbe`]) before it is stale.
+    frame_event_at: Option<Instant>,
 }
 
 impl Default for BusMonitor {
@@ -109,6 +115,7 @@ impl BusMonitor {
             decay: ERROR_DECAY,
             probed_at: None,
             probe_ok: false,
+            frame_event_at: None,
         }
     }
 
@@ -171,6 +178,7 @@ impl BusMonitor {
     pub fn on_error_frame_at(&mut self, class: u32, data: &[u8], now: Instant) -> BusState {
         self.stats.error_frames += 1;
         self.last_error_at = Some(now);
+        self.frame_event_at = Some(now);
         let before = self.state;
         if class & CAN_ERR_ACK != 0 {
             self.stats.ack_errors += 1;
@@ -215,12 +223,16 @@ impl BusMonitor {
     /// period unless a working probe is authoritative.
     pub fn on_data_frame(&mut self, now: Instant) {
         match self.state {
-            BusState::BusOff => self.change(BusState::ErrorActive, "data frame received"),
+            BusState::BusOff => {
+                self.frame_event_at = Some(now);
+                self.change(BusState::ErrorActive, "data frame received");
+            }
             BusState::ErrorPassive | BusState::ErrorWarning if !self.probe_ok => {
                 let quiet = self
                     .last_error_at
                     .is_none_or(|t| now.saturating_duration_since(t) >= self.decay);
                 if quiet {
+                    self.frame_event_at = Some(now);
                     self.change(BusState::ErrorActive, "data frames without error frames");
                 }
             }
@@ -253,6 +265,22 @@ impl BusMonitor {
         }
     }
 
+    /// Apply a result published by a [`StateProbe`] (read at `read_at`; the
+    /// thread already logged failures). A state read before the last error
+    /// frame or frame-driven change is stale and ignored.
+    fn apply_published_probe(&mut self, now: Instant, read_at: Instant, outcome: ProbeOutcome) {
+        self.probed_at = Some(now);
+        match outcome {
+            ProbeOutcome::State(state) => {
+                self.probe_ok = true;
+                if self.frame_event_at.is_none_or(|t| read_at >= t) {
+                    self.change(state, "controller state read");
+                }
+            }
+            ProbeOutcome::Unsupported | ProbeOutcome::Failed => self.probe_ok = false,
+        }
+    }
+
     /// Apply a probe result read at `now`. `Ok(None)`: the driver does not
     /// report its state; `Err`: the state could not be read. Both fall back
     /// to the error-frame / data-frame heuristics.
@@ -282,6 +310,215 @@ impl BusMonitor {
                 }
             }
         }
+    }
+}
+
+/// How long dropping a [`StateProbe`] waits for its thread to stop before
+/// leaving it behind (a probe stuck in the kernel cannot be interrupted).
+pub const PROBE_STOP_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Result of one read of the real controller state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    State(BusState),
+    /// The driver does not report its state.
+    Unsupported,
+    /// The read failed (logged by the probe thread).
+    Failed,
+}
+
+impl ProbeOutcome {
+    fn code(self) -> u64 {
+        match self {
+            Self::Unsupported => 1,
+            Self::Failed => 2,
+            Self::State(s) => {
+                3 + match s {
+                    BusState::Unknown => 0,
+                    BusState::ErrorActive => 1,
+                    BusState::ErrorWarning => 2,
+                    BusState::ErrorPassive => 3,
+                    BusState::BusOff => 4,
+                }
+            }
+        }
+    }
+
+    fn from_code(code: u64) -> Self {
+        match code {
+            1 => Self::Unsupported,
+            2 => Self::Failed,
+            4 => Self::State(BusState::ErrorActive),
+            5 => Self::State(BusState::ErrorWarning),
+            6 => Self::State(BusState::ErrorPassive),
+            7 => Self::State(BusState::BusOff),
+            _ => Self::State(BusState::Unknown),
+        }
+    }
+
+    fn same_kind(self, other: Self) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+}
+
+/// How long to wait after a probe before the next one.
+fn probe_interval(last: ProbeOutcome, degraded: bool) -> Duration {
+    match last {
+        ProbeOutcome::Unsupported | ProbeOutcome::Failed => PROBE_RETRY,
+        ProbeOutcome::State(s) if degraded || s != BusState::ErrorActive => PROBE_INTERVAL_DEGRADED,
+        ProbeOutcome::State(_) => PROBE_INTERVAL_ACTIVE,
+    }
+}
+
+#[derive(Debug)]
+struct ProbeShared {
+    /// Last published probe: `(µs since epoch << 16) | (sequence << 8) |
+    /// outcome code`, in one atomic so a reader never sees a torn result.
+    /// 0: nothing published yet.
+    published: AtomicU64,
+    /// The owner's state is not error-active: probe every 100 ms.
+    degraded: AtomicBool,
+    stop: AtomicBool,
+}
+
+/// Reads the real controller state (e.g. netlink `IFLA_CAN_STATE`) on a
+/// background thread and publishes it through an atomic, so a slow or
+/// blocked read never delays [`send`](super::CanTransport::send) /
+/// [`recv`](super::CanTransport::recv): they only call
+/// [`apply_to`](Self::apply_to), which reads the atomic.
+///
+/// Rate as [`BusMonitor::probe_due`]: every [`PROBE_INTERVAL_DEGRADED`] while
+/// the state is not error-active, every [`PROBE_INTERVAL_ACTIVE`] otherwise,
+/// [`PROBE_RETRY`] after a failed or unsupported read. The first result is
+/// logged (info; a failure at warn, once until a read succeeds again). The
+/// thread stops when this is dropped; a read stuck in the kernel is left
+/// behind after [`PROBE_STOP_TIMEOUT`].
+#[derive(Debug)]
+pub struct StateProbe {
+    shared: Arc<ProbeShared>,
+    thread: Option<JoinHandle<()>>,
+    epoch: Instant,
+    seen: u64,
+    name: String,
+}
+
+impl StateProbe {
+    /// Start the probe thread for interface `name`; `probe` reads the state
+    /// (`Ok(None)`: the driver does not report it).
+    pub fn spawn<F>(name: &str, mut probe: F) -> io::Result<Self>
+    where
+        F: FnMut() -> io::Result<Option<BusState>> + Send + 'static,
+    {
+        let shared = Arc::new(ProbeShared {
+            published: AtomicU64::new(0),
+            degraded: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        let epoch = Instant::now();
+        let s = shared.clone();
+        let label = name.to_owned();
+        let thread = std::thread::Builder::new()
+            .name("cg-bus-probe".into())
+            .spawn(move || probe_loop(&label, &s, epoch, &mut probe))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+            epoch,
+            seen: 0,
+            name: name.to_owned(),
+        })
+    }
+
+    /// Apply the last published state to `monitor` (if new) and tell the
+    /// thread whether `monitor` is degraded. Never blocks.
+    pub fn apply_to(&mut self, monitor: &mut BusMonitor, now: Instant) {
+        let v = self.shared.published.load(Ordering::Acquire);
+        if v != 0 && v != self.seen {
+            self.seen = v;
+            let read_at = self.epoch + Duration::from_micros(v >> 16);
+            monitor.apply_published_probe(now, read_at, ProbeOutcome::from_code(v & 0xff));
+        }
+        let degraded = monitor.state() != BusState::ErrorActive;
+        if self.shared.degraded.swap(degraded, Ordering::Relaxed) != degraded
+            && degraded
+            && let Some(t) = &self.thread
+        {
+            // re-plan the next read with the 100 ms interval
+            t.thread().unpark();
+        }
+    }
+}
+
+impl Drop for StateProbe {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        let Some(t) = self.thread.take() else { return };
+        t.thread().unpark();
+        let deadline = Instant::now() + PROBE_STOP_TIMEOUT;
+        while !t.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if t.is_finished() {
+            let _ = t.join();
+        } else {
+            warn!(
+                "{}: the controller state read is stuck; leaving its thread behind",
+                self.name
+            );
+        }
+    }
+}
+
+fn probe_loop(
+    name: &str,
+    shared: &ProbeShared,
+    epoch: Instant,
+    probe: &mut dyn FnMut() -> io::Result<Option<BusState>>,
+) {
+    let mut seq: u64 = 0;
+    let mut last: Option<(Instant, ProbeOutcome)> = None;
+    while !shared.stop.load(Ordering::Acquire) {
+        if let Some((at, outcome)) = last {
+            let interval = probe_interval(outcome, shared.degraded.load(Ordering::Relaxed));
+            let wait = interval.saturating_sub(at.elapsed());
+            if !wait.is_zero() {
+                // woken early by a state change or by drop
+                std::thread::park_timeout(wait);
+                continue;
+            }
+        }
+        let read_at = Instant::now();
+        let outcome = match probe() {
+            Ok(Some(s)) => ProbeOutcome::State(s),
+            Ok(None) => ProbeOutcome::Unsupported,
+            Err(e) => {
+                if last.is_some_and(|(_, o)| o == ProbeOutcome::Failed) {
+                    debug!("{name}: reading the CAN controller state failed again: {e}");
+                } else {
+                    warn!(
+                        "{name}: reading the CAN controller state failed: {e}; using error \
+                         and data frames, retrying every {PROBE_RETRY:?}"
+                    );
+                }
+                ProbeOutcome::Failed
+            }
+        };
+        let changed_kind = last.is_none_or(|(_, o)| !o.same_kind(outcome));
+        match outcome {
+            ProbeOutcome::State(s) if changed_kind => {
+                info!("{name}: CAN controller state read: {s:?}")
+            }
+            ProbeOutcome::Unsupported if changed_kind => info!(
+                "{name}: the driver does not report the CAN controller state; using error \
+                 and data frames"
+            ),
+            _ => {}
+        }
+        seq = seq.wrapping_add(1);
+        let micros = read_at.saturating_duration_since(epoch).as_micros() as u64;
+        let v = (micros << 16) | ((seq & 0xff) << 8) | outcome.code();
+        shared.published.store(v, Ordering::Release);
+        last = Some((Instant::now(), outcome));
     }
 }
 
@@ -568,6 +805,130 @@ mod tests {
         ] {
             assert_ne!(ERROR_FILTER & class, 0, "{class:#x}");
         }
+    }
+
+    /// Call `apply_to` like `send`/`recv` do, on another thread, and report
+    /// whether it returned within `limit` (a blocked call is released by the
+    /// caller later, so the test never hangs).
+    fn apply_returns_within(
+        mut p: StateProbe,
+        mut m: BusMonitor,
+        limit: Duration,
+    ) -> Option<(StateProbe, BusMonitor, Duration)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            p.apply_to(&mut m, Instant::now());
+            let _ = tx.send((p, m, t.elapsed()));
+        });
+        rx.recv_timeout(limit).ok()
+    }
+
+    // I-A: the netlink read (RTM_GETLINK, under the kernel's RTNL lock, no
+    // timeout) must never run inside send()/recv(): a probe that blocks must
+    // not delay them.
+    #[test]
+    fn a_blocking_probe_never_delays_send_or_recv() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let p = StateProbe::spawn("test", move || {
+            let _ = blocked.lock().unwrap().recv(); // blocks until released
+            Ok(Some(BusState::ErrorActive))
+        })
+        .unwrap();
+        let m = BusMonitor::new(BusState::ErrorActive);
+        let r = apply_returns_within(p, m, Duration::from_millis(500));
+        let _ = release.send(()); // unblock the probe (stub: the blocked apply)
+        let (_p, m, took) = r.expect("apply_to blocked on the probe");
+        assert!(took < Duration::from_millis(50), "{took:?}");
+        assert_eq!(m.state(), BusState::ErrorActive);
+    }
+
+    fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    // I-A: the state read in the background is published and used.
+    #[test]
+    fn the_published_probe_state_is_applied() {
+        let mut p = StateProbe::spawn("test", || Ok(Some(BusState::ErrorPassive))).unwrap();
+        let mut m = BusMonitor::new(BusState::ErrorActive);
+        assert!(wait_for(|| {
+            p.apply_to(&mut m, Instant::now());
+            m.state() == BusState::ErrorPassive
+        }));
+        // authoritative: data frames do not decay it
+        m.on_data_frame(Instant::now() + ERROR_DECAY * 4);
+        assert_eq!(m.state(), BusState::ErrorPassive);
+    }
+
+    // I-A: rate as before: 1 s while error-active, 100 ms once an error frame
+    // made the state degraded (the probe thread is woken up).
+    #[test]
+    fn the_probe_thread_keeps_the_rate_and_speeds_up_when_degraded() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let mut p = StateProbe::spawn("test", move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(BusState::ErrorActive))
+        })
+        .unwrap();
+        let mut m = BusMonitor::new(BusState::ErrorActive);
+        assert!(wait_for(|| calls.load(Ordering::SeqCst) == 1));
+        std::thread::sleep(Duration::from_millis(300));
+        p.apply_to(&mut m, Instant::now());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "probed again within 1 s");
+        m.on_error_frame(CAN_ERR_BUSOFF, &NO_DATA);
+        p.apply_to(&mut m, Instant::now()); // publishes the degraded hint
+        assert!(wait_for(|| calls.load(Ordering::SeqCst) >= 2));
+        assert!(wait_for(|| {
+            p.apply_to(&mut m, Instant::now());
+            m.state() == BusState::ErrorActive
+        }));
+    }
+
+    // I-A: a state read before a later error frame is stale and ignored.
+    #[test]
+    fn a_published_state_older_than_an_error_frame_is_ignored() {
+        let t0 = Instant::now();
+        let mut m = BusMonitor::new(BusState::ErrorActive);
+        m.on_error_frame_at(CAN_ERR_BUSOFF, &NO_DATA, ms(t0, 10));
+        let active = ProbeOutcome::State(BusState::ErrorActive);
+        m.apply_published_probe(ms(t0, 11), ms(t0, 9), active);
+        assert!(m.is_bus_off());
+        m.apply_published_probe(ms(t0, 12), ms(t0, 11), active);
+        assert_eq!(m.state(), BusState::ErrorActive);
+    }
+
+    // I-A: the thread (and the probe it owns) stops when the owner drops it.
+    #[test]
+    fn the_probe_thread_stops_on_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let p = StateProbe::spawn("test", move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        })
+        .unwrap();
+        assert!(wait_for(|| calls.load(Ordering::SeqCst) == 1));
+        let t = Instant::now();
+        drop(p);
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "drop waited for the 5 s retry"
+        );
+        assert_eq!(Arc::strong_count(&calls), 1, "the probe was not dropped");
     }
 
     fn would_block() -> io::Error {

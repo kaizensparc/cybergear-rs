@@ -54,6 +54,20 @@ the caller instead of being logged and dropped.
   not error-active and every second otherwise. If netlink is unavailable or
   fails, the error-frame / data-frame rules apply and it is retried after 5 s.
   A stopped or sleeping interface reads as `BusOff`.
+- **The netlink read never runs in `send`/`recv`** (final review I-A). It is
+  an `RTM_GETLINK` under the kernel's global RTNL lock with no timeout, and it
+  used to run inside `send`/`recv` (the 200 Hz control loop). It now runs on a
+  background thread owned by the transport (`bus::StateProbe`, also exported
+  as `transport::StateProbe`), at the same rate (100 ms while not
+  error-active, 1 s otherwise, 5 s after a failure; woken at once when an
+  error frame degrades the state). The thread publishes the result through an
+  atomic; `send`/`recv` only read it. A state read older than the last error
+  frame (or frame-driven change) is ignored. The thread stops when the
+  transport is dropped (a read stuck in the kernel is left behind after
+  200 ms, `PROBE_STOP_TIMEOUT`). No receive timeout is set on the netlink
+  socket: socketcan 4's `CanInterface` opens a fresh socket per query and does
+  not expose it. The first result is logged at startup (info; a failure at
+  warn, once until a read succeeds again).
 - **Error-passive / error-warning decay.** Without a working netlink read,
   they end once a data frame arrives 250 ms (`ERROR_DECAY`,
   `set_error_decay`) after the last error frame, so a motor powered after the
