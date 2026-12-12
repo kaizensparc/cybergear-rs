@@ -21,7 +21,7 @@ frames, replays scripted replies and can inject errors.
 
 ```toml
 [dependencies]
-cybergear-rs = { git = "https://github.com/kaizensparc/cybergear-rs", branch = "socketcan" }
+cybergear-rs = { git = "https://github.com/kaizensparc/cybergear-rs", branch = "socketcan" } # 0.2
 # USB dongle instead / in addition:
 # cybergear-rs = { git = "...", branch = "socketcan", features = ["canusb"] }
 ```
@@ -65,8 +65,48 @@ Command methods (`enable_motor`, `write_parameter`, `motion_control`, …) send 
 frame and then drain replies without blocking. `get_device_id` and
 `read_parameter` wait for the reply up to `Controller::response_timeout()`
 (default 50 ms, see `set_response_timeout`). All methods return
-`Result<_, MotorError>`; a bus-off is reported as
-`MotorError::Transport(TransportError::BusOff)`.
+`Result<_, MotorError>`.
+
+## Error handling
+
+Nothing is swallowed; a safety-relevant application should handle each of these:
+
+| Situation | How it is reported |
+|-----------|--------------------|
+| Bus-off | `MotorError::Transport(TransportError::BusOff)` from **every** call until the controller restarts (`restart-ms`, or `ip link set can0 type can restart`); `bus_state() == BusOff` |
+| Motor not acknowledging (unpowered / unplugged) | `bus_state() == ErrorPassive` (SocketCAN), `transport_stats().ack_errors`; feedback stops (`last_feedback_age`) |
+| Motor fault report (type 21) | `take_fault_events()` (`FaultFlags`: over-/undervoltage, over-current, driver chip, …); `enable_motor*` fail with `MotorError::Fault` until `clear_fault` |
+| No answer | `MotorError::Timeout { motor, request }` |
+| Undecodable answer | `MotorError::Protocol(_)` |
+| Command not taking effect | `*_confirmed` → `MotorError::Unconfirmed { feedback, .. }` |
+| Parameter not applied | `write_parameter_verified` → `MotorError::VerifyMismatch` |
+| NaN / out-of-range value | `MotorError::InvalidValue` (nothing sent) |
+| USB dongle unplugged | `TransportError::Disconnected` |
+
+Confirmed commands wait for a type-2 feedback frame received *after* the
+command (the CyberGear answers types 1/3/4/6/18 with one): `enable_motor_confirmed`
+needs `Run` mode without fault flags, `disable_motor_confirmed` needs `Reset`,
+`clear_fault_confirmed` needs `Reset` without fault flags. Use them (with a
+short timeout) on enable/disable/configuration paths and the fire-and-forget
+methods for per-tick setpoints:
+
+```rust,ignore
+use std::time::Duration;
+let t = Duration::from_millis(20);
+motors.write_parameter_verified(127, Parameter::LimitTorque(2.0), 1e-3, t)?;
+motors.enable_motor_confirmed(127, t)?;
+loop {
+    motors.write_parameter(127, Parameter::LocRef(target))?; // per tick
+    motors.poll()?;
+    for ev in motors.take_fault_events() {
+        if ev.report.is_fault() { /* STOP */ }
+    }
+}
+```
+
+Replies carry no request tag: a reply is accepted only if it was received
+after its request was sent (pending frames are drained first), but a late
+reply still on the wire when the request goes out cannot be told apart.
 
 The demo (`examples/demo.rs`) runs a leader/follower loop with two motors:
 
@@ -129,4 +169,14 @@ cargo check --target aarch64-unknown-linux-gnu --features socketcan
 
 The Waveshare USB-CAN-A dongle (2 Mbaud serial, `/dev/ttyUSB0`) is still
 supported behind the `canusb` feature, but proved unreliable; SocketCAN is the
-recommended transport.
+recommended transport. It hides controller errors (`bus_state()` is `Unknown`),
+so rely on feedback timeouts. `CanUsbConfig` sets the write timeout (10 ms) and
+automatic retransmission (on by default; the 0.1 code turned it off).
+
+## Configuration registers
+
+`write_config_register`/`read_config_register` access the 0x2xxx registers of
+the vendor tool's parameter table with the type-18/17 frame layout. The CAN
+section of the manual only documents types 17/18 for 0x70xx, and translated
+tables disagree on some indices (`CAN_TIMEOUT`: 0x200C vs 0x2012), so check the
+read-back on your firmware before relying on a write.
