@@ -370,6 +370,14 @@ fn probe_interval(last: ProbeOutcome, degraded: bool) -> Duration {
     }
 }
 
+/// How long after the last read (or the start, before any read) a
+/// [`StateProbe`] that published nothing new is considered stuck: three
+/// times the longest interval planned after `last`, plus [`PROBE_RETRY`].
+fn probe_stale_after(last: Option<ProbeOutcome>) -> Duration {
+    let last = last.unwrap_or(ProbeOutcome::State(BusState::ErrorActive));
+    probe_interval(last, false) * 3 + PROBE_RETRY
+}
+
 #[derive(Debug)]
 struct ProbeShared {
     /// Last published probe: `(µs since epoch << 16) | (sequence << 8) |
@@ -400,6 +408,9 @@ pub struct StateProbe {
     epoch: Instant,
     seen: u64,
     name: String,
+    /// The thread was found dead or stuck (and the monitor told so); cleared
+    /// when it publishes again.
+    lost: bool,
 }
 
 impl StateProbe {
@@ -426,17 +437,56 @@ impl StateProbe {
             epoch,
             seen: 0,
             name: name.to_owned(),
+            lost: false,
         })
     }
 
     /// Apply the last published state to `monitor` (if new) and tell the
     /// thread whether `monitor` is degraded. Never blocks.
+    ///
+    /// A probe thread that died (e.g. the probe panicked) or published
+    /// nothing new for three times its planned interval plus
+    /// [`PROBE_RETRY`] (a read stuck in the kernel) counts as a failed read:
+    /// the monitor falls back to the error-frame / data-frame heuristics
+    /// (warned once, until the thread publishes again).
     pub fn apply_to(&mut self, monitor: &mut BusMonitor, now: Instant) {
         let v = self.shared.published.load(Ordering::Acquire);
         if v != 0 && v != self.seen {
             self.seen = v;
+            if self.lost {
+                self.lost = false;
+                info!("{}: the controller state read works again", self.name);
+            }
             let read_at = self.epoch + Duration::from_micros(v >> 16);
             monitor.apply_published_probe(now, read_at, ProbeOutcome::from_code(v & 0xff));
+        }
+        if !self.lost {
+            let dead = self.thread.as_ref().is_none_or(|t| t.is_finished());
+            let (last_read, last) = if v == 0 {
+                (self.epoch, None)
+            } else {
+                (
+                    self.epoch + Duration::from_micros(v >> 16),
+                    Some(ProbeOutcome::from_code(v & 0xff)),
+                )
+            };
+            let age = now.saturating_duration_since(last_read);
+            if dead || age > probe_stale_after(last) {
+                self.lost = true;
+                if dead {
+                    warn!(
+                        "{}: the controller state read thread died; using error and data frames",
+                        self.name
+                    );
+                } else {
+                    warn!(
+                        "{}: the controller state read is stuck (last result {age:?} ago); \
+                         using error and data frames",
+                        self.name
+                    );
+                }
+                monitor.apply_published_probe(now, now, ProbeOutcome::Failed);
+            }
         }
         let degraded = monitor.state() != BusState::ErrorActive;
         if self.shared.degraded.swap(degraded, Ordering::Relaxed) != degraded
@@ -929,6 +979,100 @@ mod tests {
             "drop waited for the 5 s retry"
         );
         assert_eq!(Arc::strong_count(&calls), 1, "the probe was not dropped");
+    }
+
+    /// A monitor made error-passive by a working probe `p` (authoritative:
+    /// data frames do not decay it).
+    fn passive_from_probe(p: &mut StateProbe) -> BusMonitor {
+        let mut m = BusMonitor::new(BusState::ErrorActive);
+        assert!(wait_for(|| {
+            p.apply_to(&mut m, Instant::now());
+            m.state() == BusState::ErrorPassive
+        }));
+        assert!(m.probe_ok);
+        m
+    }
+
+    // A probe thread that died (the probe panicked) is a failed read: data
+    // frames decay error-passive again.
+    #[test]
+    fn a_dead_probe_thread_counts_as_a_failed_read() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let mut p = StateProbe::spawn("test", move || {
+            if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(Some(BusState::ErrorPassive))
+            } else {
+                panic!("probe panicked (expected by the test)")
+            }
+        })
+        .unwrap();
+        let mut m = passive_from_probe(&mut p);
+        assert!(wait_for(|| p.thread.as_ref().unwrap().is_finished()));
+        let now = Instant::now();
+        p.apply_to(&mut m, now);
+        assert!(!m.probe_ok, "a dead probe thread still counts as working");
+        m.on_data_frame(now); // no error frame was seen: decays at once
+        assert_eq!(m.state(), BusState::ErrorActive);
+    }
+
+    // A probe stuck in a read (publishes nothing for 3 intervals + the retry
+    // period) is a failed read; it counts again once it publishes.
+    #[test]
+    fn a_stuck_probe_counts_as_a_failed_read_until_it_publishes_again() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let calls = AtomicU32::new(0);
+        let mut p = StateProbe::spawn("test", move || {
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = blocked.lock().unwrap().recv(); // stuck until released
+            }
+            Ok(Some(BusState::ErrorPassive))
+        })
+        .unwrap();
+        let mut m = passive_from_probe(&mut p);
+        let t0 = Instant::now();
+        // a read in progress is not stuck yet
+        p.apply_to(&mut m, t0 + PROBE_INTERVAL_DEGRADED * 2);
+        assert!(m.probe_ok);
+        let late = t0 + PROBE_INTERVAL_DEGRADED * 3 + PROBE_RETRY + Duration::from_millis(10);
+        p.apply_to(&mut m, late);
+        assert!(!m.probe_ok, "a stuck probe still counts as working");
+        // (no error frame was seen: any data frame decays the state)
+        m.on_data_frame(Instant::now());
+        assert_eq!(m.state(), BusState::ErrorActive);
+        // published again: authoritative again
+        let _ = release.send(());
+        assert!(wait_for(|| {
+            p.apply_to(&mut m, Instant::now());
+            m.state() == BusState::ErrorPassive
+        }));
+        assert!(m.probe_ok);
+    }
+
+    #[test]
+    fn probe_stale_after_is_three_intervals_plus_the_retry_period() {
+        let active = Some(ProbeOutcome::State(BusState::ErrorActive));
+        let passive = Some(ProbeOutcome::State(BusState::ErrorPassive));
+        assert_eq!(
+            probe_stale_after(active),
+            PROBE_INTERVAL_ACTIVE * 3 + PROBE_RETRY
+        );
+        assert_eq!(
+            probe_stale_after(None),
+            PROBE_INTERVAL_ACTIVE * 3 + PROBE_RETRY
+        );
+        assert_eq!(
+            probe_stale_after(passive),
+            PROBE_INTERVAL_DEGRADED * 3 + PROBE_RETRY
+        );
+        assert_eq!(
+            probe_stale_after(Some(ProbeOutcome::Failed)),
+            PROBE_RETRY * 4
+        );
     }
 
     fn would_block() -> io::Error {

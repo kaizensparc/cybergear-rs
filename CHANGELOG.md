@@ -68,6 +68,12 @@ the caller instead of being logged and dropped.
   socket: socketcan 4's `CanInterface` opens a fresh socket per query and does
   not expose it. The first result is logged at startup (info; a failure at
   warn, once until a read succeeds again).
+- **A dead or stuck state-read thread is detected.** If the `StateProbe`
+  thread has exited (e.g. the probe panicked) or has published nothing for
+  three times its planned interval plus 5 s (`PROBE_RETRY`) — a read stuck in
+  the kernel — `apply_to` treats it as a failed read: the netlink state stops
+  being authoritative and the data-frame decay below applies again. Warned
+  once; the probe counts again as soon as the thread publishes a new result.
 - **Error-passive / error-warning decay.** Without a working netlink read,
   they end once a data frame arrives 250 ms (`ERROR_DECAY`,
   `set_error_decay`) after the last error frame, so a motor powered after the
