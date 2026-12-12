@@ -10,6 +10,8 @@ pub mod motor;
 pub mod proto;
 pub mod transport;
 
-pub use controller::Controller;
-pub use motor::{CybergearMotor, FaultReport, MotorError};
-pub use transport::{CanTransport, TransportError};
+pub use controller::{Controller, ControllerStats};
+pub use motor::{
+    CybergearMotor, FaultEvent, FaultFlags, FaultReport, MotorError, Request, WarningFlags,
+};
+pub use transport::{BusState, CanTransport, TransportError, TransportStats};

@@ -96,16 +96,16 @@ impl<T: CanTransport> Controller<T> {
         if !CONFIG_INDEX_RANGE.contains(&index) {
             return Err(MotorError::InvalidConfigIndex(index));
         }
-        if let ConfigValue::F32(v) = value {
-            if !v.is_finite() {
-                return Err(MotorError::InvalidValue(ValueError {
-                    name: "config register",
-                    index: Some(index),
-                    value: v,
-                    min: f32::MIN,
-                    max: f32::MAX,
-                }));
-            }
+        if let ConfigValue::F32(v) = value
+            && !v.is_finite()
+        {
+            return Err(MotorError::InvalidValue(ValueError {
+                name: "config register",
+                index: Some(index),
+                value: v,
+                min: f32::MIN,
+                max: f32::MAX,
+            }));
         }
         let v = value.to_bytes();
         let i = index.to_le_bytes();
@@ -477,13 +477,11 @@ impl<T: CanTransport> Controller<T> {
         self.send(motor_id, message)?;
         let expect = Expect::new(motor_id, request, COMM_FEEDBACK);
         let result = self.wait_for(expect, timeout, |m| {
-            if fail_on_fault {
-                if let Some(ev) = m.active_fault().filter(|e| e.seq > since) {
-                    return Some(Err(MotorError::Fault {
-                        motor: m.can_id,
-                        report: ev.report,
-                    }));
-                }
+            if fail_on_fault && let Some(ev) = m.active_fault().filter(|e| e.seq > since) {
+                return Some(Err(MotorError::Fault {
+                    motor: m.can_id,
+                    report: ev.report,
+                }));
             }
             m.feedback_since(since).filter(|f| ok(f)).map(Ok)
         });
@@ -616,10 +614,10 @@ impl<T: CanTransport> Controller<T> {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match self.transport.recv(remaining)? {
                 Some((id, data)) => {
-                    if let Err(bad) = self.handle_frame(id, data) {
-                        if expect.matches(&bad) {
-                            return Err(MotorError::Protocol(bad.error));
-                        }
+                    if let Err(bad) = self.handle_frame(id, data)
+                        && expect.matches(&bad)
+                    {
+                        return Err(MotorError::Protocol(bad.error));
                     }
                 }
                 None if remaining.is_zero() => return Err(timed_out()),

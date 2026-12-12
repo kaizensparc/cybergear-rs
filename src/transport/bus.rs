@@ -132,13 +132,13 @@ impl BusMonitor {
                 }
                 _ => info!("CAN controller state {before:?} -> {:?}", self.state),
             }
-        } else if class & (CAN_ERR_ACK | CAN_ERR_TX_TIMEOUT) != 0 {
-            if let Some(suppressed) = self.log.ready() {
-                warn!(
-                    "CAN error frame {class:#x} (no ACK / TX timeout: is the motor powered and \
-                     connected?); {suppressed} similar suppressed"
-                );
-            }
+        } else if class & (CAN_ERR_ACK | CAN_ERR_TX_TIMEOUT) != 0
+            && let Some(suppressed) = self.log.ready()
+        {
+            warn!(
+                "CAN error frame {class:#x} (no ACK / TX timeout: is the motor powered and \
+                 connected?); {suppressed} similar suppressed"
+            );
         }
         self.state
     }
