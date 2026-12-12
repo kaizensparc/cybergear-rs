@@ -3,7 +3,7 @@
 //! Each test started life as a reviewer repro that *passed by demonstrating the
 //! bug*; here they are inverted so they pass only with the fix.
 
-use cybergear_rs::proto::{CanFrame, Frame, Message, MotionControl, Parameter};
+use cybergear_rs::proto::{CanFrame, Frame, Message, MotionControl, Parameter, ProtoError};
 use cybergear_rs::transport::mock::MockTransport;
 use cybergear_rs::{Controller, MotorError};
 use std::time::Duration;
@@ -76,6 +76,46 @@ fn undecodable_reply_is_a_protocol_error() {
     assert!(matches!(r, Err(MotorError::Protocol(_))), "{r:?}");
 }
 
+/// I5: NaN motion-control values are rejected instead of encoding as raw 0
+/// (= -12 N·m / -4π, full negative).
+#[test]
+fn nan_motion_control_is_rejected() {
+    let mock = MockTransport::new();
+    let mut ctrl = Controller::new(mock.clone(), HOST, [M]);
+    let mc = MotionControl {
+        torque: f32::NAN,
+        angle: 0.0,
+        velocity: 0.0,
+        kp: 1.0,
+        kd: 0.1,
+    };
+    assert!(matches!(
+        ctrl.motion_control(M, mc),
+        Err(MotorError::InvalidValue(_))
+    ));
+    assert!(mock.sent().is_empty(), "NaN setpoint reached the wire");
+}
+
+/// I5: parameter writes are finite- and range-checked.
+#[test]
+fn invalid_parameter_writes_are_rejected() {
+    let mock = MockTransport::new();
+    let mut ctrl = Controller::new(mock.clone(), HOST, [M]);
+    assert!(
+        ctrl.write_parameter(M, Parameter::LocRef(f32::NAN))
+            .is_err()
+    );
+    assert!(
+        ctrl.write_parameter(M, Parameter::LimitTorque(1000.0))
+            .is_err()
+    );
+    assert!(matches!(
+        ctrl.write_parameter(M, Parameter::LimitCur(-5.0)),
+        Err(MotorError::InvalidValue(_))
+    ));
+    assert!(mock.sent().is_empty());
+}
+
 /// I3: a type-21 fault report blocks enabling.
 #[test]
 fn fault_report_blocks_enable() {
@@ -99,5 +139,35 @@ fn fault_report_blocks_enable() {
     assert!(
         !mock.sent().iter().any(|(id, _)| id >> 24 == 3),
         "Enable frame sent"
+    );
+}
+
+/// Minor: feedback mode bits 0b11 are invalid and must not decode as Reset.
+#[test]
+fn invalid_mode_bits_are_a_decode_error() {
+    let id = (2u32 << 24) | (0b11 << 22) | (M as u32) << 8 | HOST as u32;
+    let f: Result<Frame, _> = CanFrame::from_id(id, [0x80, 0, 0x80, 0, 0x80, 0, 0, 0]).try_into();
+    assert_eq!(f, Err(ProtoError::InvalidMode(3)));
+}
+
+/// Minor: a parameter reply carrying NaN is not a value.
+#[test]
+fn nan_param_reply_is_rejected() {
+    let mock = MockTransport::new();
+    let mut ctrl = Controller::new(mock.clone(), HOST, [M]);
+    ctrl.set_response_timeout(Duration::from_millis(5));
+    let id = (17u32 << 24) | (M as u32) << 8 | HOST as u32;
+    let v = f32::NAN.to_le_bytes();
+    mock.reply_on_send(
+        read_req_id(),
+        [(id, [0x19, 0x70, 0, 0, v[0], v[1], v[2], v[3]])],
+    );
+    let r = ctrl.read_parameter(M, Parameter::MechPos(0.0));
+    assert!(
+        matches!(
+            r,
+            Err(MotorError::Protocol(ProtoError::NonFiniteValue(0x7019)))
+        ),
+        "{r:?}"
     );
 }

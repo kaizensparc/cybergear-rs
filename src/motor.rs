@@ -1,6 +1,6 @@
 //! Per-motor state tracked by the [`Controller`](crate::controller::Controller).
 
-use crate::proto::{Message, MotorFeedback, Parameter, ProtoError};
+use crate::proto::{Message, MotorFeedback, Parameter, ProtoError, ValueError};
 use crate::transport::TransportError;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -30,6 +30,9 @@ pub enum MotorError {
     /// before the motor is enabled again.
     #[error("motor {motor} reports a fault ({report})")]
     Fault { motor: u8, report: FaultReport },
+    /// A value is non-finite or outside the motor's range; nothing was sent.
+    #[error("invalid value: {0}")]
+    InvalidValue(#[from] ValueError),
     /// The motor answered, but its reply could not be decoded.
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtoError),

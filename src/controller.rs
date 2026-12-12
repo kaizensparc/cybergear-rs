@@ -213,12 +213,19 @@ impl<T: CanTransport> Controller<T> {
         })
     }
 
+    /// Write a parameter (fire-and-forget). The value is checked first
+    /// ([`Parameter::validate`]); an invalid one fails with
+    /// [`MotorError::InvalidValue`] and nothing is sent.
     pub fn write_parameter(&mut self, motor_id: u8, param: Parameter) -> Result<(), MotorError> {
+        param.validate()?;
         self.command(motor_id, Message::WriteSingleParam(param))
     }
 
-    /// Operation-control mode command (communication type 1).
+    /// Operation-control mode command (communication type 1). Every field is
+    /// checked first ([`MotionControl::validate`]); an invalid one fails with
+    /// [`MotorError::InvalidValue`] and nothing is sent.
     pub fn motion_control(&mut self, motor_id: u8, mc: MotionControl) -> Result<(), MotorError> {
+        mc.validate()?;
         self.command(motor_id, Message::MotionControl(mc))
     }
 
@@ -577,6 +584,33 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, id(1, 0xFFFF, M1));
         assert_eq!(sent[0].1, mc.to_can_data());
+    }
+
+    #[test]
+    fn invalid_values_are_rejected_before_sending() {
+        let (mock, mut ctrl) = setup();
+        let r = ctrl.write_parameter(M1, Parameter::LimitTorque(f32::NAN));
+        assert!(
+            matches!(r, Err(MotorError::InvalidValue(ref e)) if e.index == Some(0x700B)),
+            "{r:?}"
+        );
+        let mc = MotionControl {
+            torque: 0.0,
+            angle: f32::INFINITY,
+            velocity: 0.0,
+            kp: 1.0,
+            kd: 0.1,
+        };
+        assert!(matches!(
+            ctrl.motion_control(M1, mc),
+            Err(MotorError::InvalidValue(_))
+        ));
+        assert!(matches!(ctrl.set_run_mode(M1, RunMode::Speed), Ok(())));
+        assert_eq!(
+            mock.sent().len(),
+            1,
+            "only the valid run-mode write is sent"
+        );
     }
 
     #[test]

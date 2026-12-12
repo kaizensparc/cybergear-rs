@@ -11,6 +11,46 @@ pub enum ProtoError {
     UnknownParameter(u16),
     #[error("invalid run mode {0}")]
     InvalidRunMode(u8),
+    /// A parameter reply carries NaN or an infinity.
+    #[error("parameter {0:#06x} has a non-finite value")]
+    NonFiniteValue(u16),
+    /// Feedback mode bits (22-23) hold the undefined value 3.
+    #[error("invalid feedback mode {0}")]
+    InvalidMode(u8),
+}
+
+/// A value outside what the motor accepts (see [`Parameter::validate`] and
+/// [`MotionControl::validate`]).
+#[derive(Error, Debug, Clone, Copy, PartialEq)]
+#[error("{name} = {value} is invalid (must be finite, within {min}..={max})")]
+pub struct ValueError {
+    /// Field or parameter name.
+    pub name: &'static str,
+    /// Parameter index (`None` for motion-control fields).
+    pub index: Option<u16>,
+    pub value: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+fn check_range(
+    name: &'static str,
+    index: Option<u16>,
+    value: f32,
+    min: f32,
+    max: f32,
+) -> Result<(), ValueError> {
+    if value.is_finite() && (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(ValueError {
+            name,
+            index,
+            value,
+            min,
+            max,
+        })
+    }
 }
 
 /// Mask of the valid bits of an extended (29-bit) CAN identifier.
@@ -104,7 +144,7 @@ impl TryFrom<CanFrame> for Frame {
             2 => Ok(Self {
                 dst_id: frame.ext_id[0],
                 src_id: frame.ext_id[1],
-                message: Message::MotorFeedback(frame.into()),
+                message: Message::MotorFeedback(frame.try_into()?),
             }),
             3 => Ok(Self {
                 dst_id: frame.ext_id[0],
@@ -288,6 +328,10 @@ impl TryFrom<CanFrame> for Parameter {
         let float_param =
             f32::from_le_bytes([frame.data[4], frame.data[5], frame.data[6], frame.data[7]]);
         let i16_param = i16::from_le_bytes([frame.data[4], frame.data[5]]);
+        let is_float = !matches!(index, 0x7005 | 0x701D);
+        if is_float && (0x7005..=0x7020).contains(&index) && !float_param.is_finite() {
+            return Err(ProtoError::NonFiniteValue(index));
+        }
 
         match index {
             0x7005 => Ok(Self::RunMode(frame.data[4].try_into()?)),
@@ -314,6 +358,58 @@ impl TryFrom<CanFrame> for Parameter {
 }
 
 impl Parameter {
+    /// Check the value against the manual's limits (spec 4.1.12): every float
+    /// must be finite; `iq_ref` ±23 A, `spd_ref` ±30 rad/s, `limit_torque`
+    /// 0..12 N·m, `limit_spd` 0..30 rad/s, `limit_cur` 0..23 A,
+    /// `cur_filt_gain` 0..1, gains ≥ 0. `loc_ref` has no documented range
+    /// (it is a multi-turn position), so only finiteness is checked.
+    pub fn validate(&self) -> Result<(), ValueError> {
+        let i = Some(self.index());
+        const ANY: f32 = f32::MAX;
+        match *self {
+            Self::RunMode(_) | Self::Rotation(_) => Ok(()),
+            Self::IqRef(v) => check_range("iq_ref", i, v, -23.0, 23.0),
+            Self::SpdRef(v) => check_range("spd_ref", i, v, -30.0, 30.0),
+            Self::LimitTorque(v) => check_range("limit_torque", i, v, 0.0, 12.0),
+            Self::CurKp(v) => check_range("cur_kp", i, v, 0.0, ANY),
+            Self::CurKi(v) => check_range("cur_ki", i, v, 0.0, ANY),
+            Self::CurFiltGain(v) => check_range("cur_filt_gain", i, v, 0.0, 1.0),
+            Self::LocRef(v) => check_range("loc_ref", i, v, -ANY, ANY),
+            Self::LimitSpd(v) => check_range("limit_spd", i, v, 0.0, 30.0),
+            Self::LimitCur(v) => check_range("limit_cur", i, v, 0.0, 23.0),
+            Self::MechPos(v) => check_range("mech_pos", i, v, -ANY, ANY),
+            Self::IqFilter(v) => check_range("iqf", i, v, -ANY, ANY),
+            Self::MechVeloc(v) => check_range("mech_vel", i, v, -ANY, ANY),
+            Self::Vbus(v) => check_range("vbus", i, v, -ANY, ANY),
+            Self::LocKp(v) => check_range("loc_kp", i, v, 0.0, ANY),
+            Self::SpdKp(v) => check_range("spd_kp", i, v, 0.0, ANY),
+            Self::SpdKi(v) => check_range("spd_ki", i, v, 0.0, ANY),
+        }
+    }
+
+    /// The float value of the parameter (`None` for `RunMode`/`Rotation`).
+    pub fn as_f32(&self) -> Option<f32> {
+        match *self {
+            Self::RunMode(_) | Self::Rotation(_) => None,
+            Self::IqRef(v)
+            | Self::SpdRef(v)
+            | Self::LimitTorque(v)
+            | Self::CurKp(v)
+            | Self::CurKi(v)
+            | Self::CurFiltGain(v)
+            | Self::LocRef(v)
+            | Self::LimitSpd(v)
+            | Self::LimitCur(v)
+            | Self::MechPos(v)
+            | Self::IqFilter(v)
+            | Self::MechVeloc(v)
+            | Self::Vbus(v)
+            | Self::LocKp(v)
+            | Self::SpdKp(v)
+            | Self::SpdKi(v) => Some(v),
+        }
+    }
+
     /// The parameter index (see spec 4.1.12).
     pub fn index(&self) -> u16 {
         let data = self.to_can_data();
@@ -407,6 +503,18 @@ impl From<CanFrame> for MotionControl {
 }
 
 impl MotionControl {
+    /// Check every field is finite and within the encodable range (torque
+    /// ±12 N·m, angle ±4π rad, velocity ±30 rad/s, kp 0..500, kd 0..5).
+    /// The encoders clamp, so an out-of-range value would silently become a
+    /// different setpoint (and NaN would become the full negative value).
+    pub fn validate(&self) -> Result<(), ValueError> {
+        check_range("torque", None, self.torque, -12.0, 12.0)?;
+        check_range("angle", None, self.angle, -4.0 * PIf32, 4.0 * PIf32)?;
+        check_range("velocity", None, self.velocity, -30.0, 30.0)?;
+        check_range("kp", None, self.kp, 0.0, 500.0)?;
+        check_range("kd", None, self.kd, 0.0, 5.0)
+    }
+
     /// Torque setpoint as stored in bits 8-23 of the identifier (little-endian).
     pub fn to_ext_id_data(&self) -> [u8; 2] {
         float_to_u16(self.torque, -12f32, 12f32).to_le_bytes()
@@ -455,9 +563,17 @@ pub struct MotorFeedback {
     pub current_temperature: f32,
 }
 
-impl std::convert::From<CanFrame> for MotorFeedback {
-    fn from(frame: CanFrame) -> Self {
+impl TryFrom<CanFrame> for MotorFeedback {
+    type Error = ProtoError;
+
+    fn try_from(frame: CanFrame) -> Result<Self, Self::Error> {
         let flt_byte = frame.ext_id[2];
+        let mode = match (flt_byte & 0xC0) >> 6 {
+            0 => ModeStatus::Reset,
+            1 => ModeStatus::Calibration,
+            2 => ModeStatus::Run,
+            m => return Err(ProtoError::InvalidMode(m)),
+        };
         let angle = u16_to_float(
             u16::from_be_bytes([frame.data[0], frame.data[1]]),
             -4f32 * PIf32,
@@ -473,7 +589,7 @@ impl std::convert::From<CanFrame> for MotorFeedback {
             -12f32,
             12f32,
         );
-        Self {
+        Ok(Self {
             fault: flt_byte & 0x3F != 0,
             not_calibrated: flt_byte & (1 << 5) != 0,
             hall_encoding_failure: flt_byte & (1 << 4) != 0,
@@ -481,16 +597,12 @@ impl std::convert::From<CanFrame> for MotorFeedback {
             over_temperature: flt_byte & (1 << 2) != 0,
             over_current: flt_byte & (1 << 1) != 0,
             undervoltage_fault: flt_byte & 1 != 0,
-            mode: match (flt_byte & 0xC0) >> 6 {
-                2 => ModeStatus::Run,
-                1 => ModeStatus::Calibration,
-                _ => ModeStatus::Reset,
-            },
+            mode,
             current_angle: angle,
             current_angular_velocity: velocity,
             current_torque: torque,
             current_temperature: (u16::from_be_bytes([frame.data[6], frame.data[7]]) as f32) / 10.0,
-        }
+        })
     }
 }
 
@@ -674,12 +786,12 @@ mod tests {
         ];
         for (bit, get) in flags {
             let id = (2 << 24) | (1 << bit) | ((MOTOR as u32) << 8) | HOST as u32;
-            let fb = MotorFeedback::from(CanFrame::from_id(id, [0; 8]));
+            let fb = MotorFeedback::try_from(CanFrame::from_id(id, [0; 8])).unwrap();
             assert!(get(&fb), "bit {bit} not decoded");
             assert!(fb.fault, "bit {bit} should set fault");
         }
         let id = (2 << 24) | ((MOTOR as u32) << 8) | HOST as u32;
-        let fb = MotorFeedback::from(CanFrame::from_id(id, [0; 8]));
+        let fb = MotorFeedback::try_from(CanFrame::from_id(id, [0; 8])).unwrap();
         assert!(!fb.fault);
         assert!(matches!(fb.mode, ModeStatus::Reset));
     }
@@ -712,6 +824,97 @@ mod tests {
         .into();
         assert_eq!(can.id(), (4 << 24) | ((HOST as u32) << 8) | MOTOR as u32);
         assert_eq!(can.data, [1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn parameter_validation_uses_manual_limits() {
+        for ok in [
+            Parameter::LimitTorque(0.0),
+            Parameter::LimitTorque(12.0),
+            Parameter::LimitSpd(30.0),
+            Parameter::LimitCur(23.0),
+            Parameter::SpdRef(-30.0),
+            Parameter::IqRef(23.0),
+            Parameter::CurFiltGain(1.0),
+            // loc_ref has no documented range (multi-turn position): finite only
+            Parameter::LocRef(1000.0),
+            Parameter::LocKp(30.0),
+            Parameter::RunMode(RunMode::Speed),
+            Parameter::Rotation(-3),
+        ] {
+            assert_eq!(ok.validate(), Ok(()), "{ok:?}");
+        }
+        for bad in [
+            Parameter::LimitTorque(12.5),
+            Parameter::LimitTorque(-0.1),
+            Parameter::LimitSpd(31.0),
+            Parameter::LimitCur(-5.0),
+            Parameter::SpdRef(30.5),
+            Parameter::IqRef(-24.0),
+            Parameter::CurFiltGain(1.5),
+            Parameter::LocKp(-1.0),
+            Parameter::LocRef(f32::NAN),
+            Parameter::LocRef(f32::INFINITY),
+            Parameter::SpdKi(f32::NAN),
+        ] {
+            let err = bad.validate().unwrap_err();
+            assert_eq!(err.index, Some(bad.index()), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn motion_control_validation() {
+        let ok = MotionControl {
+            torque: 12.0,
+            angle: -4.0 * PIf32,
+            velocity: 30.0,
+            kp: 500.0,
+            kd: 5.0,
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        for (i, bad) in [
+            MotionControl {
+                torque: f32::NAN,
+                ..ok
+            },
+            MotionControl {
+                angle: f32::INFINITY,
+                ..ok
+            },
+            MotionControl {
+                velocity: 31.0,
+                ..ok
+            },
+            MotionControl { kp: -1.0, ..ok },
+            MotionControl { kd: 5.5, ..ok },
+            MotionControl {
+                torque: -12.5,
+                ..ok
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(bad.validate().is_err(), "case {i}: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn non_finite_parameter_reply_is_a_decode_error() {
+        let id = (17 << 24) | ((MOTOR as u32) << 8) | HOST as u32;
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let b = v.to_le_bytes();
+            let res: Result<Frame, _> =
+                CanFrame::from_id(id, [0x19, 0x70, 0, 0, b[0], b[1], b[2], b[3]]).try_into();
+            assert_eq!(res, Err(ProtoError::NonFiniteValue(0x7019)));
+        }
+    }
+
+    #[test]
+    fn invalid_feedback_mode_is_a_decode_error() {
+        let id = (2 << 24) | (0b11 << 22) | ((MOTOR as u32) << 8) | HOST as u32;
+        let res: Result<Frame, _> = CanFrame::from_id(id, [0; 8]).try_into();
+        assert_eq!(res, Err(ProtoError::InvalidMode(3)));
     }
 
     #[test]
@@ -997,19 +1200,21 @@ mod tests {
     #[test]
     fn motor_feedback_scaling_uses_documented_ranges() {
         let id = (2 << 24) | ((MOTOR as u32) << 8) | HOST as u32;
-        let fb = MotorFeedback::from(CanFrame::from_id(
+        let fb = MotorFeedback::try_from(CanFrame::from_id(
             id,
             [0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x01, 0x90],
-        ));
+        ))
+        .unwrap();
         assert!(approx(fb.current_angle, 4.0 * PIf32, 1e-4));
         assert!(approx(fb.current_angular_velocity, -30.0, 1e-4));
         assert!(approx(fb.current_torque, 12.0, 1e-4));
         assert!(approx(fb.current_temperature, 40.0, 1e-4));
 
-        let fb = MotorFeedback::from(CanFrame::from_id(
+        let fb = MotorFeedback::try_from(CanFrame::from_id(
             id,
             [0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00],
-        ));
+        ))
+        .unwrap();
         assert!(approx(fb.current_angle, -4.0 * PIf32, 1e-4));
         assert!(approx(fb.current_angular_velocity, 30.0, 1e-4));
         assert!(approx(fb.current_torque, -12.0, 1e-4));
