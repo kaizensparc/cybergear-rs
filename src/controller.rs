@@ -1161,6 +1161,71 @@ mod tests {
         assert!(matches!(r, Err(MotorError::Timeout { .. })), "{r:?}");
     }
 
+    // A parameter reply must be finite: NaN *and* ±inf are protocol errors, never a value.
+    #[test]
+    fn non_finite_parameter_reply_is_never_returned() {
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (mock, mut ctrl) = setup();
+            ctrl.set_response_timeout(Duration::from_millis(5));
+            let b = v.to_le_bytes();
+            mock.reply_on_send(
+                id(17, HOST as u32, M2),
+                [(id(17, M2 as u32, HOST), [0x19, 0x70, 0, 0, b[0], b[1], b[2], b[3]])],
+            );
+            let r = ctrl.read_parameter(M2, Parameter::MechPos(0.0));
+            assert!(
+                matches!(
+                    r,
+                    Err(MotorError::Protocol(ProtoError::NonFiniteValue(0x7019)))
+                ),
+                "{v}: {r:?}"
+            );
+            assert_eq!(ctrl.motor(M2).unwrap().parameter(0x7019), None, "{v}");
+        }
+    }
+
+    // A valid reply for another index is never returned for the requested one.
+    #[test]
+    fn reply_for_another_index_is_not_the_answer() {
+        let (mock, mut ctrl) = setup();
+        ctrl.set_response_timeout(Duration::from_millis(5));
+        mock.reply_on_send(
+            id(17, HOST as u32, M2),
+            [reply(M2, Message::ReadSingleParam(Parameter::LocRef(-5.0e10)))],
+        );
+        let r = ctrl.read_parameter(M2, Parameter::MechPos(0.0));
+        assert!(
+            matches!(r, Err(MotorError::Timeout { motor: M2, .. })),
+            "{r:?}"
+        );
+    }
+
+    // A reply for the requested index from another motor (or to another
+    // host) is not the answer either.
+    #[test]
+    fn reply_from_another_motor_or_to_another_host_is_not_the_answer() {
+        let (mock, mut ctrl) = setup();
+        ctrl.set_response_timeout(Duration::from_millis(5));
+        let other_host: CanFrame = Frame {
+            src_id: M2,
+            dst_id: HOST + 1,
+            message: Message::ReadSingleParam(Parameter::MechPos(-7.0e10)),
+        }
+        .into();
+        mock.reply_on_send(
+            id(17, HOST as u32, M2),
+            [
+                reply(M1, Message::ReadSingleParam(Parameter::MechPos(-6.0e10))),
+                (other_host.id(), other_host.data),
+            ],
+        );
+        let r = ctrl.read_parameter(M2, Parameter::MechPos(0.0));
+        assert!(
+            matches!(r, Err(MotorError::Timeout { motor: M2, .. })),
+            "{r:?}"
+        );
+    }
+
     fn fb_mode(angle: f32, mode: ModeStatus) -> (u32, [u8; 8]) {
         let mut f = feedback(angle);
         f.mode = mode;

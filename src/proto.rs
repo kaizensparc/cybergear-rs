@@ -945,6 +945,24 @@ mod tests {
         }
     }
 
+    // Every float parameter (not only MechPos) rejects NaN and ±inf replies.
+    #[test]
+    fn every_float_parameter_rejects_non_finite_replies() {
+        let id = (17 << 24) | ((MOTOR as u32) << 8) | HOST as u32;
+        for index in [
+            0x7006u16, 0x700A, 0x700B, 0x7010, 0x7011, 0x7014, 0x7016, 0x7017, 0x7018, 0x7019,
+            0x701A, 0x701B, 0x701C, 0x701E, 0x701F, 0x7020,
+        ] {
+            let i = index.to_le_bytes();
+            for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let b = v.to_le_bytes();
+                let res: Result<Frame, _> =
+                    CanFrame::from_id(id, [i[0], i[1], 0, 0, b[0], b[1], b[2], b[3]]).try_into();
+                assert_eq!(res, Err(ProtoError::NonFiniteValue(index)), "{index:#x} {v}");
+            }
+        }
+    }
+
     #[test]
     fn invalid_feedback_mode_is_a_decode_error() {
         let id = (2 << 24) | (0b11 << 22) | ((MOTOR as u32) << 8) | HOST as u32;
