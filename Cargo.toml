@@ -18,6 +18,8 @@ canusb = ["dep:serial"]
 libc = "0.2"
 log = "0.4"
 serial = { version = "0.4.0", optional = true }
+# firmware: SHA-256 of app images (checked against the official ones)
+sha2 = { version = "0.10", default-features = false }
 thiserror = "2.0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -363,6 +363,22 @@ pub struct FirmwareImage {
     version: FirmwareVersion,
     build: String,
     crc32: u32,
+    sha256: [u8; 32],
+}
+
+/// SHA-256 of `bytes`.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// Lower-case hex of `bytes`.
+pub fn to_hex(bytes: &[u8]) -> String {
+    use fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 impl fmt::Debug for FirmwareImage {
@@ -432,11 +448,13 @@ impl FirmwareImage {
         let time = c_string(&bytes[vb + 0x30..vb + 0x40]).unwrap_or("?");
         let build = format!("{date} {time}");
         let crc32 = crc32(&bytes);
+        let sha256 = sha256(&bytes);
         Ok(Self {
             bytes,
             version,
             build,
             crc32,
+            sha256,
         })
     }
 
@@ -465,11 +483,21 @@ impl FirmwareImage {
         self.crc32
     }
 
-    /// The matching entry of [`KNOWN_IMAGES`] (length and CRC-32 equal).
+    /// SHA-256 of the image.
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// Whether this is the image `k` describes (length, CRC-32 and SHA-256 equal).
+    pub fn matches(&self, k: &KnownImage) -> bool {
+        k.len == self.bytes.len()
+            && k.crc32 == self.crc32
+            && k.sha256.eq_ignore_ascii_case(&to_hex(&self.sha256))
+    }
+
+    /// The matching entry of [`KNOWN_IMAGES`] ([`matches`](Self::matches)).
     pub fn known(&self) -> Option<&'static KnownImage> {
-        KNOWN_IMAGES
-            .iter()
-            .find(|k| k.len == self.bytes.len() && k.crc32 == self.crc32)
+        KNOWN_IMAGES.iter().find(|k| self.matches(k))
     }
 
     /// Number of 8-byte data packets.
@@ -528,8 +556,16 @@ impl fmt::Display for OtaStage {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum FirmwareError {
-    #[error("CAN transport: {0}")]
-    Transport(#[from] TransportError),
+    /// The CAN interface failed; `stage` is set inside [`flash_image`] (the
+    /// motor may then sit in its bootloader), `None` elsewhere.
+    #[error(
+        "{}CAN transport: {source}",
+        .stage.map(|s| format!("stage {s}: ")).unwrap_or_default()
+    )]
+    Transport {
+        stage: Option<OtaStage>,
+        source: TransportError,
+    },
     #[error("no reply to {what} within {timeout:?}")]
     Timeout { what: String, timeout: Duration },
     #[error("motor still reports mode {mode:?} after the stop request")]
@@ -556,10 +592,28 @@ pub enum FirmwareError {
     UnexpectedKind { index: u16, kind: u8 },
 }
 
+impl From<TransportError> for FirmwareError {
+    fn from(source: TransportError) -> Self {
+        FirmwareError::Transport {
+            stage: None,
+            source,
+        }
+    }
+}
+
 impl FirmwareError {
+    /// A transport error during `stage` of an update.
+    pub fn transport_at(stage: OtaStage, source: TransportError) -> Self {
+        FirmwareError::Transport {
+            stage: Some(stage),
+            source,
+        }
+    }
+
     /// The update stage the error happened in (`None` outside [`flash_image`]).
     pub fn stage(&self) -> Option<OtaStage> {
         match self {
+            FirmwareError::Transport { stage, .. } => *stage,
             FirmwareError::NoAck { stage, .. }
             | FirmwareError::Refused { stage, .. }
             | FirmwareError::BadResume { stage, .. }
@@ -627,8 +681,10 @@ pub fn read_uid<T: CanTransport + ?Sized>(
 
 /// Read a string parameter of the vendor table (type 9, e.g. [`index::APP_CODE_VERSION`]).
 ///
-/// The reply is 4 frames of 4 bytes (16 bytes, NUL padded), concatenated in
-/// arrival order. Retries until `timeout`.
+/// The reply is 4 frames of 4 bytes (16 bytes, NUL padded); byte 3 of each
+/// frame is its chunk number (0-3). Chunks are taken in sequence: one out of
+/// sequence (e.g. the tail of an earlier, timed-out answer) restarts the
+/// assembly, at that chunk if it is chunk 0. Retries until `timeout`.
 pub fn read_param_string<T: CanTransport + ?Sized>(
     t: &mut T,
     host: u8,
@@ -641,8 +697,9 @@ pub fn read_param_string<T: CanTransport + ?Sized>(
         let (id, data) = para_read_request(host, motor, index);
         t.send(id, &data)?;
         let try_until = deadline_after(Duration::from_millis(200)).min(deadline);
-        let mut buf = Vec::with_capacity(16);
-        while buf.len() < 16 {
+        let mut buf = [0u8; 16];
+        let mut next = 0u8;
+        while next < 4 {
             let chunk = wait_for(t, try_until, |id, d| {
                 parse_para_read_reply(id, d, host, motor).filter(|c| c.index == index)
             })?;
@@ -653,9 +710,19 @@ pub fn read_param_string<T: CanTransport + ?Sized>(
                     kind: c.kind,
                 });
             }
-            buf.extend_from_slice(&c.bytes);
+            next = if c.aux == next {
+                next + 1
+            } else if c.aux == 0 {
+                1
+            } else {
+                0
+            };
+            if next > 0 {
+                let o = usize::from(next - 1) * 4;
+                buf[o..o + 4].copy_from_slice(&c.bytes);
+            }
         }
-        if buf.len() == 16 {
+        if next == 4 {
             let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
             return Ok(String::from_utf8_lossy(&buf[..end]).trim().to_owned());
         }
@@ -836,12 +903,41 @@ pub struct OtaReport {
     pub elapsed: Duration,
 }
 
+/// Re-sends of an info, data or end frame refused with
+/// [`TransportError::TxQueueFull`] before the update fails (a full queue
+/// drains within a few frame times; a longer jam is a bus problem).
+pub const TX_QUEUE_FULL_RETRIES: u32 = 5;
+
+/// Send an OTA frame, retrying a briefly full transmit queue; errors carry `stage`.
+fn send_ota<T: CanTransport + ?Sized>(
+    t: &mut T,
+    (id, data): RawFrame,
+    stage: OtaStage,
+) -> Result<(), FirmwareError> {
+    let mut attempt = 0;
+    loop {
+        match t.send(id, &data) {
+            Ok(()) => return Ok(()),
+            Err(TransportError::TxQueueFull) if attempt < TX_QUEUE_FULL_RETRIES => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(2 * u64::from(attempt)));
+            }
+            Err(e) => return Err(FirmwareError::transport_at(stage, e)),
+        }
+    }
+}
+
 /// Write `image` to `motor` with the OTA protocol (see the module docs).
 ///
 /// `uid` must be the motor's MCU UID ([`read_uid`]): the app ignores `start`
 /// otherwise. The motor should be stopped first ([`stop_confirmed`]).
 /// `abort` is checked between frames. On error, [`FirmwareError::stage`]
-/// says what state the motor was left in.
+/// says what state the motor was left in (transport errors included).
+///
+/// One data frame is in flight. A refusal naming the packet just sent as the
+/// expected one cannot answer that packet: it is the late answer to an
+/// earlier re-send (its ack came after the ack timeout) and is skipped, so a
+/// late ack never shifts the replies against the packets.
 pub fn flash_image<T: CanTransport + ?Sized>(
     t: &mut T,
     motor: u8,
@@ -863,8 +959,9 @@ pub fn flash_image<T: CanTransport + ?Sized>(
             Ok(())
         }
     };
+    let at = |stage| move |e| FirmwareError::transport_at(stage, e);
     aborted(OtaStage::Prepare)?;
-    drain(t)?;
+    drain(t).map_err(at(OtaStage::Prepare))?;
 
     // start: the app resets into the bootloader, which erases and then acks
     let stage = OtaStage::Start;
@@ -877,7 +974,7 @@ pub fn flash_image<T: CanTransport + ?Sized>(
             Ok(()) => {}
             // recovery spam to a powered-off motor fills the queue: keep trying
             Err(TransportError::TxQueueFull | TransportError::BusOff) if !first => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(at(stage)(e)),
         }
         if first {
             progress(OtaEvent::StartSent);
@@ -886,7 +983,9 @@ pub fn flash_image<T: CanTransport + ?Sized>(
         let try_until = deadline_after(opts.start_resend).min(deadline);
         match wait_for(t, try_until, |id, d| {
             parse_ota_reply(id, d, TYPE_OTA_START, motor)
-        })? {
+        })
+        .map_err(at(stage))?
+        {
             Some(OtaReply::Accepted) => break,
             Some(OtaReply::Refused { expected }) => {
                 return Err(FirmwareError::Refused { stage, expected });
@@ -904,14 +1003,16 @@ pub fn flash_image<T: CanTransport + ?Sized>(
     let mut retries = 0u32;
     // info
     let stage = OtaStage::Info;
-    let (id, data) = ota_info_frame(motor, image.len() as u32, packets);
+    let frame = ota_info_frame(motor, image.len() as u32, packets);
     let mut attempt = 0;
     loop {
         aborted(stage)?;
-        t.send(id, &data)?;
+        send_ota(t, frame, stage)?;
         match wait_for(t, deadline_after(opts.ack_timeout), |id, d| {
             parse_ota_reply(id, d, TYPE_OTA_INFO, motor)
-        })? {
+        })
+        .map_err(at(stage))?
+        {
             Some(OtaReply::Accepted) => break,
             Some(OtaReply::Refused { expected }) => {
                 return Err(FirmwareError::Refused { stage, expected });
@@ -942,11 +1043,16 @@ pub fn flash_image<T: CanTransport + ?Sized>(
     while next < packets {
         let stage = OtaStage::Data { packet: next };
         aborted(stage)?;
-        let (id, data) = ota_data_frame(motor, next as u16, image.packet(next));
-        t.send(id, &data)?;
+        send_ota(t, ota_data_frame(motor, next as u16, image.packet(next)), stage)?;
+        // (a refusal expecting the packet just sent is a stale one: skipped)
+        let stale = OtaReply::Refused {
+            expected: next as u16,
+        };
         match wait_for(t, deadline_after(opts.ack_timeout), |id, d| {
-            parse_ota_reply(id, d, TYPE_OTA_DATA, motor)
-        })? {
+            parse_ota_reply(id, d, TYPE_OTA_DATA, motor).filter(|r| *r != stale)
+        })
+        .map_err(at(stage))?
+        {
             Some(OtaReply::Accepted) => {
                 next += 1;
                 attempt = 0;
@@ -996,14 +1102,16 @@ pub fn flash_image<T: CanTransport + ?Sized>(
 
     // end
     let stage = OtaStage::End;
-    let (id, data) = ota_end_frame(motor, packets);
+    let frame = ota_end_frame(motor, packets);
     let mut attempt = 0;
     loop {
         aborted(stage)?;
-        t.send(id, &data)?;
+        send_ota(t, frame, stage)?;
         match wait_for(t, deadline_after(opts.end_timeout), |id, d| {
             parse_ota_reply(id, d, TYPE_OTA_END, motor)
-        })? {
+        })
+        .map_err(at(stage))?
+        {
             Some(OtaReply::Accepted) => break,
             Some(OtaReply::Refused { expected }) => {
                 return Err(FirmwareError::Refused { stage, expected });

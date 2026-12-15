@@ -9,6 +9,16 @@
   Specified from Xiaomi's CyberGear Debugger, RobStride's published OTA
   protocol and the CyberGear bootloader's code; tested against a simulated
   bootloader only.
+  - Transport errors carry the update stage (`FirmwareError::Transport { stage,
+    source }`); a briefly full transmit queue is retried
+    (`TX_QUEUE_FULL_RETRIES`).
+  - A data refusal naming the packet just sent (the late answer to an earlier
+    re-send) is skipped: an ack later than the ack timeout no longer shifts
+    the replies against the packets.
+  - Known images are matched by length, CRC-32 and SHA-256 (new dependency
+    `sha2`).
+  - Type-9 string replies are assembled by chunk number (byte 3), restarting
+    on a chunk out of sequence.
 
 ## 0.2.0
 
