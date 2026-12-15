@@ -324,6 +324,13 @@ fn image_validation() {
         FirmwareImage::parse(b),
         Err(ImageError::FactoryImage(0x0800_01D1))
     );
+    // (the real one is 212 992 bytes, larger than the app area: still named as such)
+    let mut b = synthetic_image(212_992);
+    b[4..8].copy_from_slice(&0x0800_01D1u32.to_le_bytes());
+    assert_eq!(
+        FirmwareImage::parse(b),
+        Err(ImageError::FactoryImage(0x0800_01D1))
+    );
 
     let mut b = synthetic_image(5000);
     b[4..8].copy_from_slice(&0x0800_2210u32.to_le_bytes()); // not Thumb

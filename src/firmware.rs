@@ -400,12 +400,6 @@ impl FirmwareImage {
         if len < min {
             return Err(ImageError::TooShort { len, min });
         }
-        if len > MAX_IMAGE_LEN {
-            return Err(ImageError::TooLarge {
-                len,
-                max: MAX_IMAGE_LEN,
-            });
-        }
         let word =
             |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         let sp = word(0);
@@ -419,6 +413,12 @@ impl FirmwareImage {
         }
         if reset & 1 == 0 || reset >= end {
             return Err(ImageError::BadResetVector { vector: reset, end });
+        }
+        if len > MAX_IMAGE_LEN {
+            return Err(ImageError::TooLarge {
+                len,
+                max: MAX_IMAGE_LEN,
+            });
         }
         let vb = VERSION_BLOCK_OFFSET;
         let version = c_string(&bytes[vb..vb + 0x10])
