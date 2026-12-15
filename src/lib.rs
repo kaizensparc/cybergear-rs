@@ -6,6 +6,7 @@
 //! - [`motor`]: per-motor state and [`MotorError`].
 
 pub mod controller;
+pub mod firmware;
 pub mod motor;
 pub mod proto;
 pub mod transport;

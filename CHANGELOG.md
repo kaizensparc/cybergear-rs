@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `firmware` module: firmware version read-out (type 0 MCU UID, type 9 string
+  parameters such as `AppCodeVersion` 0x1003) and firmware update over CAN with
+  the vendor OTA protocol (types 11-14: start, info, 8-byte data packets, end),
+  image validation (`FirmwareImage`, known official images), `stop_confirmed`.
+  Specified from Xiaomi's CyberGear Debugger, RobStride's published OTA
+  protocol and the CyberGear bootloader's code; tested against a simulated
+  bootloader only.
+
 ## 0.2.0
 
 Error-handling release: every failure of the bus or the motor is reported to

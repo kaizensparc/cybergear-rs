@@ -1,0 +1,743 @@
+//! Tests replaying the OTA exchange against a simulated motor whose
+//! bootloader follows the disassembled state machine (see the module docs).
+
+use super::*;
+use crate::transport::mock::MockTransport;
+use std::sync::{Arc, Mutex};
+
+const MOTOR: u8 = 64;
+const HOST: u8 = 1;
+const UID: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+/// A synthetic app image: valid vector table, version block "9.8.7.6".
+fn synthetic_image(len: usize) -> Vec<u8> {
+    let mut b: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+    b[0..4].copy_from_slice(&0x2000_7028u32.to_le_bytes());
+    b[4..8].copy_from_slice(&0x0800_2211u32.to_le_bytes());
+    let vb = VERSION_BLOCK_OFFSET;
+    b[vb..vb + 0x40].fill(0);
+    b[vb..vb + 7].copy_from_slice(b"9.8.7.6");
+    b[vb + 0x10..vb + 0x15].copy_from_slice(&[b'V', 9, 8, 7, 6]);
+    b[vb + 0x20..vb + 0x2B].copy_from_slice(b"Dec 15 2026");
+    b[vb + 0x30..vb + 0x38].copy_from_slice(b"12:34:56");
+    b
+}
+
+fn image(len: usize) -> FirmwareImage {
+    FirmwareImage::parse(synthetic_image(len)).expect("valid synthetic image")
+}
+
+#[derive(Debug, Default)]
+struct Sim {
+    in_bootloader: bool,
+    flash: Vec<u8>,
+    packcnt: u32,
+    info: Option<(u32, u32)>,
+    done: bool,
+    /// Drop the reply to these data packets once.
+    drop_reply_once: Vec<u32>,
+    /// Pretend these packets got lost on the bus (no write, no reply), once.
+    lose_frame_once: Vec<u32>,
+    /// Ignore `start` (app refuses, e.g. wrong UID handling).
+    ignore_start: bool,
+    starts_seen: u32,
+    mode: u8,
+}
+
+fn ack(ty: u8, ok: bool, expected: u32) -> RawFrame {
+    let status: u16 = if ok {
+        0
+    } else {
+        u16::from(OTA_STATUS_REFUSED) << 8
+    };
+    let e = (expected as u16).to_le_bytes();
+    let data = if ok {
+        [0; 8]
+    } else {
+        [e[0], e[1], 0, 0, 0, 0, 0, 0]
+    };
+    (ext_id(ty, status | u16::from(MOTOR), OTA_HOST_ID), data)
+}
+
+fn simulated_motor(
+    sim: Arc<Mutex<Sim>>,
+) -> impl FnMut(u32, &[u8; 8]) -> Vec<RawFrame> + Send + 'static {
+    move |id, data| {
+        let mut s = sim.lock().unwrap();
+        let (ty, area, target) = split_id(id);
+        if target != MOTOR {
+            return vec![];
+        }
+        if !s.in_bootloader {
+            return match ty {
+                TYPE_GET_ID => vec![(ext_id(0, u16::from(MOTOR), GET_ID_REPLY_TARGET), UID)],
+                TYPE_STOP => {
+                    s.mode = 0;
+                    let host = area as u8;
+                    vec![(
+                        ext_id(TYPE_FEEDBACK, u16::from(MOTOR), host),
+                        [0x80, 0, 0x7F, 0xFF, 0x7F, 0xFF, 0x01, 0x2C],
+                    )]
+                }
+                TYPE_PARA_READ => {
+                    let index = u16::from_le_bytes([data[0], data[1]]);
+                    let s16: &[u8; 16] = match index {
+                        index::APP_CODE_VERSION => b"1.2.0.0\0\0\0\0\0\0\0\0\0",
+                        index::BOOT_CODE_VERSION => b"0.1.5\0\0\0\0\0\0\0\0\0\0\0",
+                        _ => b"Jul  6 2023\0\0\0\0\0",
+                    };
+                    let host = area as u8;
+                    (0..4)
+                        .map(|k| {
+                            let c = &s16[k * 4..k * 4 + 4];
+                            let i = index.to_le_bytes();
+                            (
+                                ext_id(TYPE_PARA_READ, u16::from(MOTOR), host),
+                                [
+                                    i[0],
+                                    i[1],
+                                    PARAM_KIND_STRING,
+                                    k as u8,
+                                    c[0],
+                                    c[1],
+                                    c[2],
+                                    c[3],
+                                ],
+                            )
+                        })
+                        .collect()
+                }
+                TYPE_OTA_START => {
+                    s.starts_seen += 1;
+                    if s.ignore_start || *data != UID || area != u16::from(OTA_HOST_ID) {
+                        return vec![];
+                    }
+                    // reset, back up, erase, then ack
+                    s.in_bootloader = true;
+                    s.flash = vec![0xFF; APP_REGION_LEN];
+                    vec![ack(TYPE_OTA_START, true, 0)]
+                }
+                _ => vec![],
+            };
+        }
+        match ty {
+            TYPE_OTA_INFO => {
+                let len = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                let packs = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                s.info = Some((len, packs));
+                s.packcnt = 0;
+                vec![ack(TYPE_OTA_INFO, true, 0)]
+            }
+            TYPE_OTA_DATA => {
+                let idx = u32::from(area);
+                if let Some(p) = s.lose_frame_once.iter().position(|&p| p == idx) {
+                    s.lose_frame_once.remove(p);
+                    return vec![];
+                }
+                if idx == s.packcnt {
+                    let o = idx as usize * 8;
+                    s.flash[o..o + 8].copy_from_slice(data);
+                    s.packcnt += 1;
+                    if let Some(p) = s.drop_reply_once.iter().position(|&p| p == idx) {
+                        s.drop_reply_once.remove(p);
+                        return vec![];
+                    }
+                    vec![ack(TYPE_OTA_DATA, true, 0)]
+                } else {
+                    let pc = s.packcnt;
+                    vec![ack(TYPE_OTA_DATA, false, pc)]
+                }
+            }
+            TYPE_OTA_END => {
+                let n = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                if n == s.packcnt && n != 0 {
+                    s.done = true;
+                    s.in_bootloader = false;
+                    vec![ack(TYPE_OTA_END, true, 0)]
+                } else {
+                    let pc = s.packcnt;
+                    vec![ack(TYPE_OTA_END, false, pc)]
+                }
+            }
+            _ => vec![],
+        }
+    }
+}
+
+fn fast_opts() -> OtaOptions {
+    OtaOptions {
+        start_timeout: Duration::from_millis(300),
+        start_resend: Duration::from_millis(50),
+        ack_timeout: Duration::from_millis(20),
+        max_retries: 3,
+        max_resumes: 20,
+        end_timeout: Duration::from_millis(50),
+    }
+}
+
+fn setup(sim: Sim) -> (MockTransport, Arc<Mutex<Sim>>) {
+    let sim = Arc::new(Mutex::new(sim));
+    let bus = MockTransport::new();
+    bus.set_responder(simulated_motor(sim.clone()));
+    (bus, sim)
+}
+
+fn flashed_matches(sim: &Sim, img: &FirmwareImage) -> bool {
+    let padded = img.packet_count() as usize * 8;
+    sim.flash[..img.len()] == *img.bytes()
+        && sim.flash[img.len()..padded].iter().all(|&b| b == 0xFF)
+        && sim.flash[padded..].iter().all(|&b| b == 0xFF)
+}
+
+#[test]
+fn identifiers_match_the_specified_layout() {
+    // start: type 11, host 0xFD, target motor 64; payload = UID
+    assert_eq!(ota_start_frame(64, UID), (0x0B00_FD40, UID));
+    // info: type 12; length then packet count, little endian
+    assert_eq!(
+        ota_info_frame(64, 49_348, 6169),
+        (0x0C00_FD40, [0xC4, 0xC0, 0, 0, 0x19, 0x18, 0, 0])
+    );
+    // data: type 13; the data area is the packet index
+    assert_eq!(
+        ota_data_frame(64, 0x1234, [1, 2, 3, 4, 5, 6, 7, 8]).0,
+        0x0D12_3440
+    );
+    // end: type 14, data area 0
+    assert_eq!(
+        ota_end_frame(64, 6169),
+        (0x0E00_0040, [0x19, 0x18, 0, 0, 0, 0, 0, 0])
+    );
+    // type 0 and type 9 requests carry the host id in bits 8-15
+    assert_eq!(get_id_request(1, 64), (0x0000_0140, [0; 8]));
+    assert_eq!(
+        para_read_request(1, 64, 0x1003),
+        (0x0900_0140, [0x03, 0x10, 0, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(stop_request(1, 64), (0x0400_0140, [0; 8]));
+}
+
+#[test]
+fn replies_are_decoded_and_filtered() {
+    // the bootloader answers host 0xFD with status << 8 | motor
+    assert_eq!(
+        parse_ota_reply(0x0B00_40FD, &[0; 8], TYPE_OTA_START, 64),
+        Some(OtaReply::Accepted)
+    );
+    assert_eq!(
+        parse_ota_reply(
+            0x0D0F_40FD,
+            &[0x34, 0x12, 0, 0, 0, 0, 0, 0],
+            TYPE_OTA_DATA,
+            64
+        ),
+        Some(OtaReply::Refused { expected: 0x1234 })
+    );
+    // other motor, other type, other host: not ours
+    assert_eq!(
+        parse_ota_reply(0x0D00_41FD, &[0; 8], TYPE_OTA_DATA, 64),
+        None
+    );
+    assert_eq!(
+        parse_ota_reply(0x0C00_40FD, &[0; 8], TYPE_OTA_DATA, 64),
+        None
+    );
+    assert_eq!(
+        parse_ota_reply(0x0D00_4001, &[0; 8], TYPE_OTA_DATA, 64),
+        None
+    );
+    // type-0 reply: data = motor, target 0xFE
+    assert_eq!(parse_get_id_reply(0x0000_40FE, &UID, 64), Some(UID));
+    assert_eq!(parse_get_id_reply(0x0000_41FE, &UID, 64), None);
+    // type-9 reply
+    let c = parse_para_read_reply(
+        0x0900_4001,
+        &[0x03, 0x10, 0x0A, 2, b'1', b'.', b'2', b'.'],
+        1,
+        64,
+    )
+    .unwrap();
+    assert_eq!(
+        c,
+        ParamChunk {
+            index: 0x1003,
+            kind: 0x0A,
+            aux: 2,
+            bytes: *b"1.2."
+        }
+    );
+    assert_eq!(parse_para_read_reply(0x0900_4002, &[0; 8], 1, 64), None);
+}
+
+#[test]
+fn versions_parse_and_order() {
+    let v = FirmwareVersion::parse("1.2.1.5").unwrap();
+    assert_eq!(v.to_string(), "1.2.1.5");
+    assert!(FirmwareVersion::parse("1.2.0.0").unwrap() < MECHPOS_MIN_VERSION);
+    assert!(FirmwareVersion::parse("1.2.1.10").unwrap() > MECHPOS_MIN_VERSION);
+    for bad in ["", "1.2.1", "1.2.1.5.6", "1.2.x.5", "1.2..5", "1.2.1.256"] {
+        assert_eq!(FirmwareVersion::parse(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn crc32_matches_zlib() {
+    assert_eq!(crc32(b""), 0);
+    assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+}
+
+#[test]
+fn image_validation() {
+    let img = image(5000);
+    assert_eq!(img.version(), FirmwareVersion([9, 8, 7, 6]));
+    assert_eq!(img.build(), "Dec 15 2026 12:34:56");
+    assert_eq!(img.packet_count(), 625);
+    assert_eq!(img.known(), None);
+    let odd = image(5003);
+    assert_eq!(odd.packet_count(), 626);
+    let last = odd.packet(625);
+    assert_eq!(&last[..3], &odd.bytes()[5000..]);
+    assert_eq!(&last[3..], &[0xFF; 5]);
+
+    assert_eq!(FirmwareImage::parse(vec![]), Err(ImageError::Empty));
+    assert!(matches!(
+        FirmwareImage::parse(vec![0; 100]),
+        Err(ImageError::TooShort { .. })
+    ));
+    assert!(matches!(
+        FirmwareImage::parse(synthetic_image(MAX_IMAGE_LEN + 1)),
+        Err(ImageError::TooLarge { .. })
+    ));
+    assert!(FirmwareImage::parse(synthetic_image(MAX_IMAGE_LEN)).is_ok());
+
+    let mut b = synthetic_image(5000);
+    b[0..4].copy_from_slice(&0x0800_0000u32.to_le_bytes());
+    assert_eq!(
+        FirmwareImage::parse(b),
+        Err(ImageError::BadStackPointer(0x0800_0000))
+    );
+
+    // the ST-Link factory image starts with the bootloader's vector table
+    let mut b = synthetic_image(5000);
+    b[4..8].copy_from_slice(&0x0800_01D1u32.to_le_bytes());
+    assert_eq!(
+        FirmwareImage::parse(b),
+        Err(ImageError::FactoryImage(0x0800_01D1))
+    );
+
+    let mut b = synthetic_image(5000);
+    b[4..8].copy_from_slice(&0x0800_2210u32.to_le_bytes()); // not Thumb
+    assert!(matches!(
+        FirmwareImage::parse(b),
+        Err(ImageError::BadResetVector { .. })
+    ));
+    let mut b = synthetic_image(5000);
+    b[4..8].copy_from_slice(&0x0800_9001u32.to_le_bytes()); // beyond the image
+    assert!(matches!(
+        FirmwareImage::parse(b),
+        Err(ImageError::BadResetVector { .. })
+    ));
+
+    let mut b = synthetic_image(5000);
+    b[VERSION_BLOCK_OFFSET..VERSION_BLOCK_OFFSET + 7].copy_from_slice(b"garbage");
+    assert_eq!(FirmwareImage::parse(b), Err(ImageError::NoVersion));
+
+    let mut b = synthetic_image(5000);
+    b[VERSION_BLOCK_OFFSET + 0x14] = 5;
+    assert!(matches!(
+        FirmwareImage::parse(b),
+        Err(ImageError::VersionTagMismatch { .. })
+    ));
+}
+
+/// The official images, when available locally (they are Xiaomi's, not in this repo):
+/// `CYBERGEAR_FW_DIR=/path/to/dir cargo test -- --ignored official_images`.
+#[test]
+#[ignore]
+fn official_images_are_recognised() {
+    let dir = std::env::var("CYBERGEAR_FW_DIR").expect("CYBERGEAR_FW_DIR");
+    for k in KNOWN_IMAGES {
+        let bytes = std::fs::read(std::path::Path::new(&dir).join(k.file_name)).unwrap();
+        let img = FirmwareImage::parse(bytes).unwrap();
+        assert_eq!(img.version(), k.version);
+        assert_eq!(img.known(), Some(k));
+    }
+}
+
+#[test]
+fn reads_uid_and_version_strings() {
+    let (mut bus, _sim) = setup(Sim::default());
+    assert_eq!(
+        read_uid(&mut bus, HOST, MOTOR, Duration::from_millis(200)).unwrap(),
+        UID
+    );
+    let v = read_param_string(
+        &mut bus,
+        HOST,
+        MOTOR,
+        index::APP_CODE_VERSION,
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    assert_eq!(v, "1.2.0.0");
+    let info = read_firmware_info(&mut bus, HOST, MOTOR, Duration::from_millis(200)).unwrap();
+    assert_eq!(info.uid, UID);
+    assert_eq!(info.app_version.as_deref(), Some("1.2.0.0"));
+    assert_eq!(info.boot_version.as_deref(), Some("0.1.5"));
+    assert_eq!(info.app_build.as_deref(), Some("Jul  6 2023 Jul  6 2023"));
+    assert_eq!(info.supports_mechpos(), Some(false));
+}
+
+#[test]
+fn old_firmware_without_type_9_still_reports_the_uid() {
+    let bus = MockTransport::new();
+    bus.set_responder(|id, _| {
+        let (ty, _, target) = split_id(id);
+        if ty == TYPE_GET_ID && target == MOTOR {
+            vec![(ext_id(0, u16::from(MOTOR), GET_ID_REPLY_TARGET), UID)]
+        } else {
+            vec![]
+        }
+    });
+    let mut b = bus.clone();
+    let info = read_firmware_info(&mut b, HOST, MOTOR, Duration::from_millis(50)).unwrap();
+    assert_eq!(info.uid, UID);
+    assert_eq!(info.app_version, None);
+    assert_eq!(info.supports_mechpos(), None);
+    // no other parameter read was attempted once 0x1003 went unanswered
+    let reads: Vec<u16> = bus
+        .sent()
+        .iter()
+        .filter(|(id, _)| split_id(*id).0 == TYPE_PARA_READ)
+        .map(|(_, d)| u16::from_le_bytes([d[0], d[1]]))
+        .collect();
+    assert!(reads.iter().all(|&i| i == index::APP_CODE_VERSION));
+}
+
+#[test]
+fn no_motor_times_out() {
+    let mut bus = MockTransport::new();
+    assert!(matches!(
+        read_uid(&mut bus, HOST, MOTOR, Duration::from_millis(30)),
+        Err(FirmwareError::Timeout { .. })
+    ));
+    assert!(matches!(
+        stop_confirmed(&mut bus, HOST, MOTOR, Duration::from_millis(30)),
+        Err(FirmwareError::Timeout { .. })
+    ));
+}
+
+#[test]
+fn stop_waits_for_reset_mode() {
+    let bus = MockTransport::new();
+    let n = Arc::new(Mutex::new(0));
+    let n2 = n.clone();
+    bus.set_responder(move |id, _| {
+        let mut n = n2.lock().unwrap();
+        *n += 1;
+        // first answer still reports Run mode (0b10 in bits 22-23), then Reset
+        let flags = if *n == 1 { 0x80 } else { 0x00 };
+        let _ = id;
+        vec![(
+            ext_id(TYPE_FEEDBACK, (flags << 8) | u16::from(MOTOR), HOST),
+            [0x80, 0, 0x7F, 0xFF, 0x7F, 0xFF, 0x01, 0x2C],
+        )]
+    });
+    let mut b = bus.clone();
+    let f = stop_confirmed(&mut b, HOST, MOTOR, Duration::from_millis(500)).unwrap();
+    assert_eq!(f.mode, ModeStatus::Reset);
+    assert_eq!(bus.sent().len(), 2);
+
+    // a motor that stays in Run mode is reported as such
+    let bus = MockTransport::new();
+    bus.set_responder(|_, _| {
+        vec![(
+            ext_id(TYPE_FEEDBACK, 0x8000 | u16::from(MOTOR), HOST),
+            [0; 8],
+        )]
+    });
+    let mut b = bus.clone();
+    assert!(matches!(
+        stop_confirmed(&mut b, HOST, MOTOR, Duration::from_millis(60)),
+        Err(FirmwareError::NotStopped {
+            mode: ModeStatus::Run
+        })
+    ));
+}
+
+#[test]
+fn full_update_writes_the_image_in_order() {
+    let img = image(5003);
+    let (mut bus, sim) = setup(Sim::default());
+    let abort = AtomicBool::new(false);
+    let mut events = vec![];
+    let report = flash_image(&mut bus, MOTOR, UID, &img, &fast_opts(), &abort, |e| {
+        events.push(e)
+    })
+    .unwrap();
+    let s = sim.lock().unwrap();
+    assert!(s.done);
+    assert_eq!(s.info, Some((5003, 626)));
+    assert!(flashed_matches(&s, &img));
+    assert_eq!(report.packets, 626);
+    assert_eq!(report.retries, 0);
+    assert_eq!(report.resumes, 0);
+    assert_eq!(events.first(), Some(&OtaEvent::StartSent));
+    assert!(matches!(events[1], OtaEvent::BootloaderReady { .. }));
+    assert_eq!(
+        events[2],
+        OtaEvent::InfoAccepted {
+            len: 5003,
+            packets: 626
+        }
+    );
+    assert_eq!(events.last(), Some(&OtaEvent::Finished));
+    assert!(events.contains(&OtaEvent::Progress {
+        done: 626,
+        total: 626
+    }));
+
+    // the exchange on the wire: start, info, 626 data frames in order, end
+    let sent = bus.sent();
+    assert_eq!(sent[0], ota_start_frame(MOTOR, UID));
+    assert_eq!(sent[1], ota_info_frame(MOTOR, 5003, 626));
+    for (k, f) in sent[2..628].iter().enumerate() {
+        assert_eq!(*f, ota_data_frame(MOTOR, k as u16, img.packet(k as u32)));
+    }
+    assert_eq!(sent[628], ota_end_frame(MOTOR, 626));
+    assert_eq!(sent.len(), 629);
+}
+
+#[test]
+fn lost_reply_is_recovered_by_the_bootloaders_resume_index() {
+    let img = image(4096);
+    let (mut bus, sim) = setup(Sim {
+        drop_reply_once: vec![10, 200],
+        ..Sim::default()
+    });
+    let abort = AtomicBool::new(false);
+    let mut events = vec![];
+    let report = flash_image(&mut bus, MOTOR, UID, &img, &fast_opts(), &abort, |e| {
+        events.push(e)
+    })
+    .unwrap();
+    let s = sim.lock().unwrap();
+    assert!(s.done);
+    assert!(flashed_matches(&s, &img));
+    // packet 10 was written but its ack lost: the resend is refused with "expect 11"
+    assert!(events.contains(&OtaEvent::Resume {
+        at: 10,
+        expected: 11
+    }));
+    assert_eq!(report.retries, 2);
+    assert_eq!(report.resumes, 2);
+}
+
+#[test]
+fn lost_frame_is_resent() {
+    let img = image(4096);
+    let (mut bus, sim) = setup(Sim {
+        lose_frame_once: vec![0, 77],
+        ..Sim::default()
+    });
+    let abort = AtomicBool::new(false);
+    let report = flash_image(&mut bus, MOTOR, UID, &img, &fast_opts(), &abort, |_| {}).unwrap();
+    let s = sim.lock().unwrap();
+    assert!(s.done);
+    assert!(flashed_matches(&s, &img));
+    assert_eq!(report.retries, 2);
+    assert_eq!(report.resumes, 0);
+}
+
+#[test]
+fn start_ignored_by_the_app_times_out_in_the_start_stage() {
+    let img = image(4096);
+    let (mut bus, sim) = setup(Sim {
+        ignore_start: true,
+        ..Sim::default()
+    });
+    let abort = AtomicBool::new(false);
+    let err = flash_image(&mut bus, MOTOR, UID, &img, &fast_opts(), &abort, |_| {}).unwrap_err();
+    assert_eq!(err.stage(), Some(OtaStage::Start));
+    let s = sim.lock().unwrap();
+    assert!(!s.in_bootloader);
+    // re-sent every start_resend (50 ms) for start_timeout (300 ms)
+    assert!((4..=8).contains(&s.starts_seen), "{}", s.starts_seen);
+}
+
+#[test]
+fn wrong_uid_is_ignored_by_the_app() {
+    let img = image(4096);
+    let (mut bus, sim) = setup(Sim::default());
+    let abort = AtomicBool::new(false);
+    let err = flash_image(&mut bus, MOTOR, [0; 8], &img, &fast_opts(), &abort, |_| {}).unwrap_err();
+    assert!(matches!(
+        err,
+        FirmwareError::NoAck {
+            stage: OtaStage::Start,
+            ..
+        }
+    ));
+    assert!(!sim.lock().unwrap().in_bootloader);
+}
+
+#[test]
+fn abort_stops_between_frames_and_reports_the_stage() {
+    let img = image(4096);
+    let (mut bus, sim) = setup(Sim::default());
+    let abort = AtomicBool::new(false);
+    let err = flash_image(&mut bus, MOTOR, UID, &img, &fast_opts(), &abort, |e| {
+        if e == (OtaEvent::Progress {
+            done: 50,
+            total: 512,
+        }) {
+            abort.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        FirmwareError::Aborted {
+            stage: OtaStage::Data { packet: 50 }
+        }
+    ));
+    assert!(err.stage().unwrap().app_may_be_erased());
+    let s = sim.lock().unwrap();
+    assert!(s.in_bootloader);
+    assert!(!s.done);
+
+    // aborted before anything is sent: nothing on the wire
+    let (mut bus, _sim) = setup(Sim::default());
+    let abort = AtomicBool::new(true);
+    let err = flash_image(&mut bus, MOTOR, UID, &img, &fast_opts(), &abort, |_| {}).unwrap_err();
+    assert!(matches!(
+        err,
+        FirmwareError::Aborted {
+            stage: OtaStage::Prepare
+        }
+    ));
+    assert!(!err.stage().unwrap().app_may_be_erased());
+    assert!(bus.sent().is_empty());
+}
+
+#[test]
+fn bootloader_going_silent_mid_transfer_is_reported() {
+    let img = image(4096);
+    let sim = Arc::new(Mutex::new(Sim::default()));
+    let bus = MockTransport::new();
+    let mut inner = simulated_motor(sim.clone());
+    bus.set_responder(move |id, d| {
+        let (ty, area, _) = split_id(id);
+        if ty == TYPE_OTA_DATA && area >= 100 {
+            vec![]
+        } else {
+            inner(id, d)
+        }
+    });
+    let mut b = bus.clone();
+    let abort = AtomicBool::new(false);
+    let err = flash_image(&mut b, MOTOR, UID, &img, &fast_opts(), &abort, |_| {}).unwrap_err();
+    assert!(matches!(
+        err,
+        FirmwareError::NoAck {
+            stage: OtaStage::Data { packet: 100 },
+            attempts: 4
+        }
+    ));
+}
+
+#[test]
+fn absurd_resume_index_is_rejected() {
+    let img = image(4096);
+    let sim = Arc::new(Mutex::new(Sim::default()));
+    let bus = MockTransport::new();
+    let mut inner = simulated_motor(sim.clone());
+    bus.set_responder(move |id, d| {
+        let (ty, area, _) = split_id(id);
+        if ty == TYPE_OTA_DATA && area == 5 {
+            vec![ack(TYPE_OTA_DATA, false, 9999)]
+        } else {
+            inner(id, d)
+        }
+    });
+    let mut b = bus.clone();
+    let abort = AtomicBool::new(false);
+    let err = flash_image(&mut b, MOTOR, UID, &img, &fast_opts(), &abort, |_| {}).unwrap_err();
+    assert!(matches!(
+        err,
+        FirmwareError::BadResume {
+            expected: 9999,
+            packets: 512,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn refused_end_is_reported() {
+    let img = image(4096);
+    let sim = Arc::new(Mutex::new(Sim::default()));
+    let bus = MockTransport::new();
+    let mut inner = simulated_motor(sim.clone());
+    bus.set_responder(move |id, d| {
+        let (ty, _, _) = split_id(id);
+        if ty == TYPE_OTA_END {
+            vec![ack(TYPE_OTA_END, false, 255)]
+        } else {
+            inner(id, d)
+        }
+    });
+    let mut b = bus.clone();
+    let abort = AtomicBool::new(false);
+    let err = flash_image(&mut b, MOTOR, UID, &img, &fast_opts(), &abort, |_| {}).unwrap_err();
+    assert!(matches!(
+        err,
+        FirmwareError::Refused {
+            stage: OtaStage::End,
+            expected: 255
+        }
+    ));
+}
+
+#[test]
+fn recovery_resends_start_until_the_bootloader_answers() {
+    // the motor is off at first (no answer, transmit queue full), then powers up
+    let img = image(4096);
+    let sim = Arc::new(Mutex::new(Sim {
+        ignore_start: true,
+        ..Sim::default()
+    }));
+    let bus = MockTransport::new();
+    let mut inner = simulated_motor(sim.clone());
+    let starts = Arc::new(Mutex::new(0u32));
+    let s2 = starts.clone();
+    let sim2 = sim.clone();
+    bus.set_responder(move |id, d| {
+        if split_id(id).0 == TYPE_OTA_START {
+            let mut n = s2.lock().unwrap();
+            *n += 1;
+            if *n == 5 {
+                // bootloader listening at power-up: accepts any start
+                sim2.lock().unwrap().ignore_start = false;
+                return inner(id, &UID);
+            }
+        }
+        inner(id, d)
+    });
+    bus.fail_next_send(TransportError::TxQueueFull); // the first send must succeed though
+    let mut b = bus.clone();
+    let abort = AtomicBool::new(false);
+    let opts = OtaOptions {
+        start_resend: Duration::from_millis(2),
+        ..fast_opts()
+    };
+    // the very first send failing is a real error (bad interface, ...)
+    assert!(matches!(
+        flash_image(&mut b, MOTOR, [0; 8], &img, &opts, &abort, |_| {}),
+        Err(FirmwareError::Transport(TransportError::TxQueueFull))
+    ));
+    let mut b = bus.clone();
+    let report = flash_image(&mut b, MOTOR, [0; 8], &img, &opts, &abort, |_| {}).unwrap();
+    assert_eq!(report.packets, 512);
+    assert!(sim.lock().unwrap().done);
+}
