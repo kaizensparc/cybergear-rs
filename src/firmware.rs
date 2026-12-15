@@ -33,7 +33,14 @@
 //! carries the packet index the bootloader expects next in bytes 0-1 (the
 //! host resumes from there).
 //!
-//! What the bootloader does (factory image of 1.2.0.0, bootloader 0.1.5):
+//! Version read-out: `BootCodeVersion` (0x1000) is the bootloader's raw
+//! 16-byte block at 0x0800_0800, a binary [`VersionTag`] (`'V' 00 01 05 01`
+//! and the build time: 0.1.5.1; the manual's table lists "0.1.5"); the app's
+//! `AppCodeVersion` (0x1003) is text. Only the bootloader build of the
+//! factory image is verified ([`KNOWN_BOOTLOADERS`], [`FirmwareInfo::ota_risks`]).
+//!
+//! What the bootloader does (factory image of 1.2.0.0, bootloader 0.1.5.1
+//! built Jul 6 2023):
 //!
 //! - The running app accepts `start` only when the payload is the motor's
 //!   UID; it then sets a RAM flag and resets into the bootloader.
@@ -165,6 +172,15 @@ pub struct ParamChunk {
     pub bytes: [u8; 4],
 }
 
+impl ParamChunk {
+    /// The 8 data bytes of the frame as received.
+    pub fn to_bytes(&self) -> [u8; 8] {
+        let i = self.index.to_le_bytes();
+        let b = self.bytes;
+        [i[0], i[1], self.kind, self.aux, b[0], b[1], b[2], b[3]]
+    }
+}
+
 /// A type-9 reply frame from `motor` to `host`.
 pub fn parse_para_read_reply(id: u32, data: &[u8; 8], host: u8, motor: u8) -> Option<ParamChunk> {
     let (ty, area, target) = split_id(id);
@@ -275,6 +291,219 @@ impl fmt::Display for FirmwareVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [a, b, c, d] = self.0;
         write!(f, "{a}.{b}.{c}.{d}")
+    }
+}
+
+/// Build time stored in a binary version tag (`year` big endian in the tag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BuildStamp {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+impl fmt::Display for BuildStamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+}
+
+/// A binary version tag: `'V'`, four version bytes, then (optionally) the
+/// build time as `year (u16 BE), month, day, hour, minute, second`.
+///
+/// Both the bootloader (at 0x0800_0800, served raw as `BootCodeVersion`
+/// 0x1000) and the app (at offset 0x810, served as `AppGitVersion` 0x1004)
+/// carry one, e.g. `56 00 01 05 01 07 e7 07 06 0f 22 15` = bootloader
+/// 0.1.5.1 built 2023-07-06 15:34:21 in Xiaomi's factory image. Read as a
+/// C string it is just `"V"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionTag {
+    pub version: FirmwareVersion,
+    /// `None` when the bytes after the version are not a plausible date.
+    pub stamp: Option<BuildStamp>,
+}
+
+impl VersionTag {
+    /// Decode a tag; `None` if `b` is not one (too short, no `'V'`, or a
+    /// printable text such as `"V1.2"`).
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < 5 || b[0] != b'V' || b[1..5].iter().all(u8::is_ascii_graphic) {
+            return None;
+        }
+        let version = FirmwareVersion([b[1], b[2], b[3], b[4]]);
+        let stamp = (b.len() >= 12)
+            .then(|| BuildStamp {
+                year: u16::from_be_bytes([b[5], b[6]]),
+                month: b[7],
+                day: b[8],
+                hour: b[9],
+                minute: b[10],
+                second: b[11],
+            })
+            .filter(|s| {
+                (2000..=2099).contains(&s.year)
+                    && (1..=12).contains(&s.month)
+                    && (1..=31).contains(&s.day)
+                    && s.hour < 24
+                    && s.minute < 60
+                    && s.second < 60
+            });
+        Some(Self { version, stamp })
+    }
+}
+
+impl fmt::Display for VersionTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.version)?;
+        if let Some(s) = self.stamp {
+            write!(f, " (tag stamp {s})")?;
+        }
+        Ok(())
+    }
+}
+
+/// A version parameter as the motor sent it (16 bytes): a binary tag or a
+/// NUL-terminated string. Returns the display text and the tag if it was one.
+pub fn decode_version_field(raw: &[u8; 16]) -> (String, Option<VersionTag>) {
+    if let Some(tag) = VersionTag::parse(raw) {
+        return (tag.version.to_string(), Some(tag));
+    }
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    (String::from_utf8_lossy(&raw[..end]).trim().to_owned(), None)
+}
+
+/// A bootloader build whose update code has been disassembled and checked
+/// against this crate's OTA implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownBootloader {
+    /// Where the disassembled copy came from.
+    pub source: &'static str,
+    pub version: FirmwareVersion,
+    pub stamp: BuildStamp,
+    /// `BootBuildDate` + `BootBuildTime` as the motor reports them.
+    pub build: &'static str,
+}
+
+/// Bootloaders whose OTA handler is verified (only the one in Xiaomi's
+/// factory image). A motor with any other build can be updated only with
+/// an explicit override: its update code was never inspected.
+pub const KNOWN_BOOTLOADERS: &[KnownBootloader] = &[KnownBootloader {
+    source: "MCU_Motor_FAC_V1.2.0.0_20230717164815.bin, 0x0800_0000-0x0800_1FFF",
+    version: FirmwareVersion([0, 1, 5, 1]),
+    stamp: BuildStamp {
+        year: 2023,
+        month: 7,
+        day: 6,
+        hour: 15,
+        minute: 34,
+        second: 21,
+    },
+    build: "Jul  6 2023 15:34:21",
+}];
+
+/// Oldest app whose OTA-start handler (type 11: UID check, RAM flag, reset
+/// into the bootloader) was disassembled: 1.2.0.0 and 1.2.1.5 were.
+pub const OTA_VERIFIED_APP_MIN: FirmwareVersion = FirmwareVersion([1, 2, 0, 0]);
+
+/// Why an update of this motor is not covered by what was verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtaRisk {
+    /// `BootCodeVersion` (0x1000) could not be read.
+    BootloaderUnknown,
+    /// The bootloader is not one of [`KNOWN_BOOTLOADERS`].
+    BootloaderUnverified {
+        version: String,
+        build: Option<String>,
+    },
+    /// The app is older than [`OTA_VERIFIED_APP_MIN`] (or unknown): its
+    /// handling of OTA start was never inspected.
+    AppUnverified { version: Option<String> },
+}
+
+impl fmt::Display for OtaRisk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let k = &KNOWN_BOOTLOADERS[0];
+        match self {
+            OtaRisk::BootloaderUnknown => write!(
+                f,
+                "the bootloader version could not be read: its update code is unknown"
+            ),
+            OtaRisk::BootloaderUnverified { version, build } => write!(
+                f,
+                "bootloader {version}{} is not the build whose update code was disassembled ({} built {}, \
+                 from Xiaomi's factory image)",
+                build
+                    .as_deref()
+                    .map(|b| format!(" built {b}"))
+                    .unwrap_or_default(),
+                k.version,
+                k.build
+            ),
+            OtaRisk::AppUnverified { version } => write!(
+                f,
+                "app firmware {} is older than {OTA_VERIFIED_APP_MIN}: how it handles OTA start (type 11) was \
+                 never inspected",
+                version.as_deref().unwrap_or("(unknown version)")
+            ),
+        }
+    }
+}
+
+/// Value kinds of the configuration table 0x2000-0x2019 (type-9 kind byte)
+/// in apps 1.2.0.0 and 1.2.1.5 (from their parameter tables); the manual's
+/// table (written against app 0.1.5, Apr 2022) lists the same 26 entries in
+/// the same order. The app keeps these values in flash and, after an update,
+/// loads the stored entries by position.
+pub const CONFIG_TABLE_V12: [(&str, u8); 26] = [
+    ("echoPara1", 2),
+    ("echoPara2", 2),
+    ("echoPara3", 2),
+    ("echoPara4", 2),
+    ("echoFreHz", 4),
+    ("MechOffset", 6),
+    ("MechPos_init", 6),
+    ("limit_torque", 6),
+    ("I_FW_MAX", 6),
+    ("motor_index", 0),
+    ("CAN_ID", 0),
+    ("CAN_MASTER", 0),
+    ("CAN_TIMEOUT", 4),
+    ("motorOverTemp", 3),
+    ("overTempTime", 4),
+    ("GearRatio", 6),
+    ("Tq_caliType", 0),
+    ("cur_filt_gain", 6),
+    ("cur_kp", 6),
+    ("cur_ki", 6),
+    ("spd_kp", 6),
+    ("spd_ki", 6),
+    ("loc_kp", 6),
+    ("spd_filt_gain", 6),
+    ("limit_spd", 6),
+    ("limit_cur", 6),
+];
+
+/// First index of the configuration table.
+pub const CONFIG_TABLE_BASE: u16 = 0x2000;
+
+/// Decode a single-frame type-9 value (`kind` as in the reply's byte 2).
+pub fn decode_param_value(kind: u8, b: [u8; 4]) -> String {
+    match kind {
+        0 => b[0].to_string(),
+        1 => (b[0] as i8).to_string(),
+        2 => u16::from_le_bytes([b[0], b[1]]).to_string(),
+        3 => i16::from_le_bytes([b[0], b[1]]).to_string(),
+        4 => u32::from_le_bytes(b).to_string(),
+        5 => i32::from_le_bytes(b).to_string(),
+        6 => f32::from_le_bytes(b).to_string(),
+        _ => format!("? (kind {kind:#04x}, bytes {})", to_hex(&b)),
     }
 }
 
@@ -679,12 +908,8 @@ pub fn read_uid<T: CanTransport + ?Sized>(
     }
 }
 
-/// Read a string parameter of the vendor table (type 9, e.g. [`index::APP_CODE_VERSION`]).
-///
-/// The reply is 4 frames of 4 bytes (16 bytes, NUL padded); byte 3 of each
-/// frame is its chunk number (0-3). Chunks are taken in sequence: one out of
-/// sequence (e.g. the tail of an earlier, timed-out answer) restarts the
-/// assembly, at that chunk if it is chunk 0. Retries until `timeout`.
+/// Read a string parameter of the vendor table (type 9, e.g. [`index::APP_CODE_VERSION`])
+/// as text (up to the first NUL). See [`read_param_bytes`].
 pub fn read_param_string<T: CanTransport + ?Sized>(
     t: &mut T,
     host: u8,
@@ -692,6 +917,51 @@ pub fn read_param_string<T: CanTransport + ?Sized>(
     index: u16,
     timeout: Duration,
 ) -> Result<String, FirmwareError> {
+    let buf = read_param_bytes(t, host, motor, index, timeout)?;
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..end]).trim().to_owned())
+}
+
+/// Every type-9 reply frame for `index` received within `window` after one
+/// request, in arrival order (evidence for `--raw`). Stops early once a
+/// complete answer arrived (chunk 3 of a string, or a single-frame value).
+pub fn read_param_raw<T: CanTransport + ?Sized>(
+    t: &mut T,
+    host: u8,
+    motor: u8,
+    index: u16,
+    window: Duration,
+) -> Result<Vec<ParamChunk>, FirmwareError> {
+    drain(t)?;
+    let (id, data) = para_read_request(host, motor, index);
+    t.send(id, &data)?;
+    let until = deadline_after(window);
+    let mut got = Vec::new();
+    while let Some(c) = wait_for(t, until, |id, d| {
+        parse_para_read_reply(id, d, host, motor).filter(|c| c.index == index)
+    })? {
+        got.push(c);
+        if c.kind != PARAM_KIND_STRING || c.aux == 3 {
+            break;
+        }
+    }
+    Ok(got)
+}
+
+/// Read the 16 raw bytes of a string parameter (type 9).
+///
+/// The reply is 4 frames of 4 bytes (16 bytes, NUL padded); byte 3 of each
+/// frame is its chunk number (0-3). Chunks are taken in sequence: one out of
+/// sequence (e.g. the tail of an earlier, timed-out answer) restarts the
+/// assembly, at that chunk if it is chunk 0. Retries until `timeout`.
+/// Version parameters can be binary ([`VersionTag`], [`decode_version_field`]).
+pub fn read_param_bytes<T: CanTransport + ?Sized>(
+    t: &mut T,
+    host: u8,
+    motor: u8,
+    index: u16,
+    timeout: Duration,
+) -> Result<[u8; 16], FirmwareError> {
     let deadline = deadline_after(timeout);
     loop {
         let (id, data) = para_read_request(host, motor, index);
@@ -723,8 +993,7 @@ pub fn read_param_string<T: CanTransport + ?Sized>(
             }
         }
         if next == 4 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            return Ok(String::from_utf8_lossy(&buf[..end]).trim().to_owned());
+            return Ok(buf);
         }
         if Instant::now() >= deadline {
             return Err(FirmwareError::Timeout {
@@ -739,12 +1008,16 @@ pub fn read_param_string<T: CanTransport + ?Sized>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmwareInfo {
     pub uid: [u8; 8],
-    /// `AppCodeVersion` (0x1003), `None` if the firmware does not answer type 9.
+    /// `AppCodeVersion` (0x1003), decoded as text or binary tag; `None` if
+    /// the firmware does not answer type 9.
     pub app_version: Option<String>,
     /// `AppBuildDate` + `AppBuildTime`.
     pub app_build: Option<String>,
-    /// `BootCodeVersion` (0x1000).
+    /// `BootCodeVersion` (0x1000), decoded (it is a binary [`VersionTag`] on
+    /// every motor seen so far, e.g. `0.1.5.1`).
     pub boot_version: Option<String>,
+    /// The bootloader's tag when 0x1000 was binary.
+    pub boot_tag: Option<VersionTag>,
     /// `BootBuildDate` + `BootBuildTime`.
     pub boot_build: Option<String>,
 }
@@ -759,6 +1032,37 @@ impl FirmwareInfo {
     pub fn supports_mechpos(&self) -> Option<bool> {
         self.app_version().map(|v| v >= MECHPOS_MIN_VERSION)
     }
+
+    /// The verified bootloader this motor runs: tag version, tag stamp and
+    /// the reported build date + time must all match.
+    pub fn known_bootloader(&self) -> Option<&'static KnownBootloader> {
+        let tag = self.boot_tag?;
+        KNOWN_BOOTLOADERS.iter().find(|k| {
+            tag.version == k.version
+                && tag.stamp == Some(k.stamp)
+                && self.boot_build.as_deref() == Some(k.build)
+        })
+    }
+
+    /// What an update from this state relies on without having been verified
+    /// (empty: bootloader and app are builds whose update code was checked).
+    pub fn ota_risks(&self) -> Vec<OtaRisk> {
+        let mut v = Vec::new();
+        match &self.boot_version {
+            None => v.push(OtaRisk::BootloaderUnknown),
+            Some(b) if self.known_bootloader().is_none() => v.push(OtaRisk::BootloaderUnverified {
+                version: b.clone(),
+                build: self.boot_build.clone(),
+            }),
+            Some(_) => {}
+        }
+        if self.app_version().is_none_or(|a| a < OTA_VERIFIED_APP_MIN) {
+            v.push(OtaRisk::AppUnverified {
+                version: self.app_version.clone(),
+            });
+        }
+        v
+    }
 }
 
 /// Read the UID (required) and the version strings (optional: older firmware
@@ -771,34 +1075,46 @@ pub fn read_firmware_info<T: CanTransport + ?Sized>(
 ) -> Result<FirmwareInfo, FirmwareError> {
     drain(t)?;
     let uid = read_uid(t, host, motor, timeout)?;
-    let mut s = |index: u16| -> Result<Option<String>, FirmwareError> {
-        match read_param_string(t, host, motor, index, timeout) {
+    let mut raw = |index: u16| -> Result<Option<[u8; 16]>, FirmwareError> {
+        match read_param_bytes(t, host, motor, index, timeout) {
             Ok(v) => Ok(Some(v)),
             Err(FirmwareError::Timeout { .. } | FirmwareError::UnexpectedKind { .. }) => Ok(None),
             Err(e) => Err(e),
         }
     };
-    let app_version = s(index::APP_CODE_VERSION)?;
+    let text = |b: Option<[u8; 16]>| b.map(|b| decode_version_field(&b).0);
+    let app_version = text(raw(index::APP_CODE_VERSION)?);
     let app_build = if app_version.is_some() {
-        join(s(index::APP_BUILD_DATE)?, s(index::APP_BUILD_TIME)?)
+        join(
+            text(raw(index::APP_BUILD_DATE)?),
+            text(raw(index::APP_BUILD_TIME)?),
+        )
     } else {
         None
     };
-    let boot_version = if app_version.is_some() {
-        s(index::BOOT_CODE_VERSION)?
+    let boot = if app_version.is_some() {
+        raw(index::BOOT_CODE_VERSION)?.map(|b| decode_version_field(&b))
     } else {
         None
     };
-    let boot_build = if boot_version.is_some() {
-        join(s(index::BOOT_BUILD_DATE)?, s(index::BOOT_BUILD_TIME)?)
+    let boot_build = if boot.is_some() {
+        join(
+            text(raw(index::BOOT_BUILD_DATE)?),
+            text(raw(index::BOOT_BUILD_TIME)?),
+        )
     } else {
         None
+    };
+    let (boot_version, boot_tag) = match boot {
+        Some((v, tag)) => (Some(v), tag),
+        None => (None, None),
     };
     Ok(FirmwareInfo {
         uid,
         app_version,
         app_build,
         boot_version,
+        boot_tag,
         boot_build,
     })
 }
@@ -1043,7 +1359,11 @@ pub fn flash_image<T: CanTransport + ?Sized>(
     while next < packets {
         let stage = OtaStage::Data { packet: next };
         aborted(stage)?;
-        send_ota(t, ota_data_frame(motor, next as u16, image.packet(next)), stage)?;
+        send_ota(
+            t,
+            ota_data_frame(motor, next as u16, image.packet(next)),
+            stage,
+        )?;
         // (a refusal expecting the packet just sent is a stale one: skipped)
         let stale = OtaReply::Refused {
             expected: next as u16,

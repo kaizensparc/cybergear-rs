@@ -58,6 +58,74 @@ struct Sim {
     /// The bootloader acknowledges every `start` seen in its loop (the real
     /// one ignores them): stray type-11 acks must not confuse the host.
     ack_every_start: bool,
+    /// Report the versions of the user's motor (app 0.3.3.2, bootloader
+    /// built Oct 11 2022) instead of the factory image's.
+    old_motor: bool,
+}
+
+/// Bootloader block of Xiaomi's factory image (0x0800_0800).
+const FACTORY_BOOT_TAG: [u8; 16] = [b'V', 0, 1, 5, 1, 0x07, 0xE7, 7, 6, 15, 34, 21, 0, 0, 0, 0];
+/// Assumed bootloader block of the user's motor (built Oct 11 2022 17:49:55).
+const OLD_BOOT_TAG: [u8; 16] = [b'V', 0, 1, 5, 1, 0x07, 0xE6, 10, 11, 17, 49, 55, 0, 0, 0, 0];
+
+fn pad16(s: &[u8]) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..s.len()].copy_from_slice(s);
+    b
+}
+
+/// The type-9 answer of the simulated app: version strings, the
+/// configuration table (CAN_ID = 64), nothing else.
+fn param_frames(old: bool, index: u16, host: u8) -> Vec<RawFrame> {
+    let i = index.to_le_bytes();
+    let id = ext_id(TYPE_PARA_READ, u16::from(MOTOR), host);
+    let s16 = match (index, old) {
+        (index::APP_CODE_VERSION, false) => Some(pad16(b"1.2.0.0")),
+        (index::APP_CODE_VERSION, true) => Some(pad16(b"0.3.3.2")),
+        (index::APP_BUILD_DATE, false) => Some(pad16(b"Jul  6 2023")),
+        (index::APP_BUILD_DATE, true) => Some(pad16(b"Nov  2 2022")),
+        (index::APP_BUILD_TIME, false) => Some(pad16(b"17:39:14")),
+        (index::APP_BUILD_TIME, true) => Some(pad16(b"17:49:31")),
+        (index::BOOT_CODE_VERSION, false) => Some(FACTORY_BOOT_TAG),
+        (index::BOOT_CODE_VERSION, true) => Some(OLD_BOOT_TAG),
+        (index::BOOT_BUILD_DATE, false) => Some(pad16(b"Jul  6 2023")),
+        (index::BOOT_BUILD_DATE, true) => Some(pad16(b"Oct 11 2022")),
+        (index::BOOT_BUILD_TIME, false) => Some(pad16(b"15:34:21")),
+        (index::BOOT_BUILD_TIME, true) => Some(pad16(b"17:49:55")),
+        _ => None,
+    };
+    if let Some(s16) = s16 {
+        return (0..4)
+            .map(|k| {
+                let c = &s16[k * 4..k * 4 + 4];
+                (
+                    id,
+                    [
+                        i[0],
+                        i[1],
+                        PARAM_KIND_STRING,
+                        k as u8,
+                        c[0],
+                        c[1],
+                        c[2],
+                        c[3],
+                    ],
+                )
+            })
+            .collect();
+    }
+    let k = usize::from(index.wrapping_sub(CONFIG_TABLE_BASE));
+    match CONFIG_TABLE_V12.get(k) {
+        Some(&(name, kind)) => {
+            let v: [u8; 4] = match (name, kind) {
+                ("CAN_ID", _) => [MOTOR, 0, 0, 0],
+                (_, 6) => 1.5f32.to_le_bytes(),
+                _ => [7, 0, 0, 0],
+            };
+            vec![(id, [i[0], i[1], kind, 0, v[0], v[1], v[2], v[3]])]
+        }
+        None => vec![],
+    }
 }
 
 fn ack(ty: u8, ok: bool, expected: u32) -> RawFrame {
@@ -118,31 +186,7 @@ fn respond(s: &mut Sim, id: u32, data: &[u8; 8]) -> Vec<RawFrame> {
                 }
                 TYPE_PARA_READ => {
                     let index = u16::from_le_bytes([data[0], data[1]]);
-                    let s16: &[u8; 16] = match index {
-                        index::APP_CODE_VERSION => b"1.2.0.0\0\0\0\0\0\0\0\0\0",
-                        index::BOOT_CODE_VERSION => b"0.1.5\0\0\0\0\0\0\0\0\0\0\0",
-                        _ => b"Jul  6 2023\0\0\0\0\0",
-                    };
-                    let host = area as u8;
-                    (0..4)
-                        .map(|k| {
-                            let c = &s16[k * 4..k * 4 + 4];
-                            let i = index.to_le_bytes();
-                            (
-                                ext_id(TYPE_PARA_READ, u16::from(MOTOR), host),
-                                [
-                                    i[0],
-                                    i[1],
-                                    PARAM_KIND_STRING,
-                                    k as u8,
-                                    c[0],
-                                    c[1],
-                                    c[2],
-                                    c[3],
-                                ],
-                            )
-                        })
-                        .collect()
+                    param_frames(s.old_motor, index, area as u8)
                 }
                 TYPE_OTA_START => {
                     s.starts_seen += 1;
@@ -426,6 +470,30 @@ fn official_images_are_recognised() {
     }
 }
 
+/// The known bootloader is the one in Xiaomi's factory image (block at 0x800:
+/// tag, date string at 0x810, time string at 0x820).
+#[test]
+#[ignore]
+fn known_bootloader_matches_the_factory_image() {
+    let dir = std::env::var("CYBERGEAR_FW_DIR").expect("CYBERGEAR_FW_DIR");
+    let fac =
+        std::fs::read(std::path::Path::new(&dir).join("MCU_Motor_FAC_V1.2.0.0_20230717164815.bin"))
+            .unwrap();
+    let block: [u8; 16] = fac[0x800..0x810].try_into().unwrap();
+    let (v, tag) = decode_version_field(&block);
+    let k = &KNOWN_BOOTLOADERS[0];
+    assert_eq!(v, k.version.to_string());
+    assert_eq!(tag.unwrap().stamp, Some(k.stamp));
+    let date: [u8; 16] = fac[0x810..0x820].try_into().unwrap();
+    let time: [u8; 16] = fac[0x820..0x830].try_into().unwrap();
+    let build = format!(
+        "{} {}",
+        decode_version_field(&date).0,
+        decode_version_field(&time).0
+    );
+    assert_eq!(build, k.build);
+}
+
 #[test]
 fn reads_uid_and_version_strings() {
     let (mut bus, _sim) = setup(Sim::default());
@@ -445,9 +513,141 @@ fn reads_uid_and_version_strings() {
     let info = read_firmware_info(&mut bus, HOST, MOTOR, Duration::from_millis(200)).unwrap();
     assert_eq!(info.uid, UID);
     assert_eq!(info.app_version.as_deref(), Some("1.2.0.0"));
-    assert_eq!(info.boot_version.as_deref(), Some("0.1.5"));
-    assert_eq!(info.app_build.as_deref(), Some("Jul  6 2023 Jul  6 2023"));
+    // 0x1000 is the bootloader's binary tag, not a string ("V" as a C string)
+    assert_eq!(info.boot_version.as_deref(), Some("0.1.5.1"));
+    assert_eq!(info.boot_build.as_deref(), Some("Jul  6 2023 15:34:21"));
+    assert_eq!(
+        info.boot_tag.unwrap().stamp.unwrap().to_string(),
+        "2023-07-06 15:34:21"
+    );
+    assert_eq!(info.app_build.as_deref(), Some("Jul  6 2023 17:39:14"));
     assert_eq!(info.supports_mechpos(), Some(false));
+    // the factory image's bootloader and app 1.2.0.0: everything verified
+    assert_eq!(info.known_bootloader(), Some(&KNOWN_BOOTLOADERS[0]));
+    assert_eq!(info.ota_risks(), vec![]);
+}
+
+#[test]
+fn the_users_old_motor_is_not_verified() {
+    let (mut bus, _sim) = setup(Sim {
+        old_motor: true,
+        ..Sim::default()
+    });
+    let info = read_firmware_info(&mut bus, HOST, MOTOR, Duration::from_millis(200)).unwrap();
+    assert_eq!(info.app_version.as_deref(), Some("0.3.3.2"));
+    assert_eq!(info.app_build.as_deref(), Some("Nov  2 2022 17:49:31"));
+    assert_eq!(info.boot_version.as_deref(), Some("0.1.5.1"));
+    assert_eq!(info.boot_build.as_deref(), Some("Oct 11 2022 17:49:55"));
+    assert_eq!(info.known_bootloader(), None);
+    let risks = info.ota_risks();
+    assert_eq!(
+        risks,
+        vec![
+            OtaRisk::BootloaderUnverified {
+                version: "0.1.5.1".into(),
+                build: Some("Oct 11 2022 17:49:55".into()),
+            },
+            OtaRisk::AppUnverified {
+                version: Some("0.3.3.2".into())
+            },
+        ]
+    );
+    let text = risks[0].to_string();
+    assert!(
+        text.contains("Oct 11 2022") && text.contains("Jul  6 2023 15:34:21"),
+        "{text}"
+    );
+    assert!(risks[1].to_string().contains("0.3.3.2"));
+}
+
+#[test]
+fn same_tag_with_another_build_string_is_not_the_known_bootloader() {
+    let mut info = FirmwareInfo {
+        uid: UID,
+        app_version: Some("1.2.1.5".into()),
+        app_build: None,
+        boot_version: Some("0.1.5.1".into()),
+        boot_tag: VersionTag::parse(&FACTORY_BOOT_TAG),
+        boot_build: Some("Jul  6 2023 15:34:21".into()),
+    };
+    assert!(info.known_bootloader().is_some());
+    info.boot_build = Some("Jul  6 2023 15:34:22".into());
+    assert!(info.known_bootloader().is_none());
+    info.boot_build = Some("Jul  6 2023 15:34:21".into());
+    info.boot_tag = VersionTag::parse(&OLD_BOOT_TAG);
+    assert!(info.known_bootloader().is_none());
+    // no bootloader read at all
+    info.boot_version = None;
+    info.boot_tag = None;
+    assert_eq!(info.ota_risks(), vec![OtaRisk::BootloaderUnknown]);
+}
+
+#[test]
+fn version_fields_decode_as_tag_or_text() {
+    // the factory bootloader block: 'V' 0.1.5.1, 2023-07-06 15:34:21
+    let (v, tag) = decode_version_field(&FACTORY_BOOT_TAG);
+    assert_eq!(v, "0.1.5.1");
+    let tag = tag.unwrap();
+    assert_eq!(tag.version, FirmwareVersion([0, 1, 5, 1]));
+    assert_eq!(tag.to_string(), "0.1.5.1 (tag stamp 2023-07-06 15:34:21)");
+    // the app's tag at 0x810 of 1.2.1.5 (AppGitVersion)
+    let app = [
+        b'V', 1, 2, 1, 5, 0x07, 0xE7, 0x0B, 0x16, 0x10, 0x22, 0x0E, 0, 0, 0, 0,
+    ];
+    assert_eq!(
+        VersionTag::parse(&app).unwrap().to_string(),
+        "1.2.1.5 (tag stamp 2023-11-22 16:34:14)"
+    );
+    // a text version stays text, including one starting with 'V'
+    assert_eq!(
+        decode_version_field(&pad16(b"0.3.3.2")),
+        ("0.3.3.2".into(), None)
+    );
+    assert_eq!(
+        decode_version_field(&pad16(b"V1.2.3")),
+        ("V1.2.3".into(), None)
+    );
+    // a tag without a plausible date keeps its version
+    let t = VersionTag::parse(&[b'V', 0, 1, 5, 1, 0xFF, 0xFF, 0, 0, 0, 0, 0]).unwrap();
+    assert_eq!((t.version, t.stamp), (FirmwareVersion([0, 1, 5, 1]), None));
+    assert_eq!(VersionTag::parse(b"V\0\x01"), None);
+}
+
+#[test]
+fn raw_reads_return_every_frame() {
+    let (mut bus, _sim) = setup(Sim::default());
+    let w = Duration::from_millis(100);
+    let c = read_param_raw(&mut bus, HOST, MOTOR, index::BOOT_CODE_VERSION, w).unwrap();
+    assert_eq!(c.len(), 4);
+    assert_eq!(c[0].to_bytes(), [0x00, 0x10, 0x0A, 0, b'V', 0, 1, 5]);
+    assert_eq!(c[1].to_bytes(), [0x00, 0x10, 0x0A, 1, 1, 0x07, 0xE7, 7]);
+    // config table: one frame per entry, kinds as in 1.2.x
+    let id = read_param_raw(&mut bus, HOST, MOTOR, 0x200A, w).unwrap();
+    assert_eq!(id.len(), 1);
+    assert_eq!(
+        (id[0].kind, decode_param_value(id[0].kind, id[0].bytes)),
+        (0, "64".into())
+    );
+    // unanswered index: nothing, after one request
+    let n = bus.sent().len();
+    assert!(
+        read_param_raw(&mut bus, HOST, MOTOR, 0x7777, Duration::from_millis(30))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(bus.sent().len(), n + 1);
+}
+
+#[test]
+fn param_values_decode_by_kind() {
+    assert_eq!(decode_param_value(0, [64, 9, 9, 9]), "64");
+    assert_eq!(decode_param_value(1, [0xFF, 0, 0, 0]), "-1");
+    assert_eq!(decode_param_value(2, [0x34, 0x12, 9, 9]), "4660");
+    assert_eq!(decode_param_value(3, [0xFE, 0xFF, 0, 0]), "-2");
+    assert_eq!(decode_param_value(4, 100_000u32.to_le_bytes()), "100000");
+    assert_eq!(decode_param_value(5, (-5i32).to_le_bytes()), "-5");
+    assert_eq!(decode_param_value(6, 7.75f32.to_le_bytes()), "7.75");
+    assert!(decode_param_value(0x0B, [1, 2, 3, 4]).contains("01020304"));
 }
 
 #[test]
@@ -852,8 +1052,10 @@ fn start_frames_queued_during_the_erase_are_harmless() {
             ..fast_opts()
         };
         let mut events = vec![];
-        let report =
-            flash_image(&mut bus, MOTOR, UID, &img, &opts, &abort, |e| events.push(e)).unwrap();
+        let report = flash_image(&mut bus, MOTOR, UID, &img, &opts, &abort, |e| {
+            events.push(e)
+        })
+        .unwrap();
         let s = sim.lock().unwrap();
         assert!(s.done, "ack_every_start {ack_every_start}");
         assert!(flashed_matches(&s, &img));
@@ -917,7 +1119,11 @@ fn transport_error_mid_transfer_names_the_stage() {
         }
     ));
     assert!(err.stage().unwrap().app_may_be_erased());
-    assert!(err.to_string().starts_with("stage data (packet 50): CAN transport:"), "{err}");
+    assert!(
+        err.to_string()
+            .starts_with("stage data (packet 50): CAN transport:"),
+        "{err}"
+    );
     assert!(sim.lock().unwrap().in_bootloader);
 
     // a transmit queue that stays full is given up on, with the stage
