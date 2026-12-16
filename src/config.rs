@@ -34,6 +34,10 @@ const COMM_READ_PARAM: u8 = 17;
 pub const INDEX_CAN_ID: u16 = 0x200A;
 /// CAN_MASTER register (`0x200B`): changing it breaks communication — refused.
 pub const INDEX_CAN_MASTER: u16 = 0x200B;
+/// motor_index register (`0x2009`): its RAM slot (`0x20000295`) is the same byte as the baud code
+/// written by type 22 (`param struct + 0xC9`), so saving it could change the CAN baud rate after a
+/// reboot — refused.
+pub const INDEX_MOTOR_INDEX: u16 = 0x2009;
 /// CAN_TIMEOUT register (`0x200C`), uint32.
 pub const INDEX_CAN_TIMEOUT: u16 = 0x200C;
 
@@ -214,7 +218,7 @@ pub fn write_config_param_timeout<T: CanTransport>(
 ) -> Result<ConfigValue, ConfigError> {
     // 1. Validate the index and the value's type *before* sending anything.
     let kind = config_register_kind(index).ok_or(ConfigError::IndexOutOfRange(index))?;
-    if index == INDEX_CAN_ID || index == INDEX_CAN_MASTER {
+    if index == INDEX_CAN_ID || index == INDEX_CAN_MASTER || index == INDEX_MOTOR_INDEX {
         return Err(ConfigError::RefusedRegister(index));
     }
     let got_kind = value_kind(&value);
@@ -455,7 +459,7 @@ mod tests {
 
     #[test]
     fn refuses_can_id_and_can_master_without_sending() {
-        for index in [INDEX_CAN_ID, INDEX_CAN_MASTER] {
+        for index in [INDEX_CAN_ID, INDEX_CAN_MASTER, INDEX_MOTOR_INDEX] {
             let mock = setup();
             let r = call(&mock, index, ConfigValue::U8(42), true);
             assert!(
