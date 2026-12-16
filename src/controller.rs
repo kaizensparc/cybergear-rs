@@ -116,6 +116,10 @@ impl<T: CanTransport> Controller<T> {
 
     /// Read a 0x2xxx configuration register (communication type 17) and
     /// return its raw bytes 4-7 (decode them according to the register type).
+    ///
+    /// App 1.2.1.5 answers type 17 for `0x2xxx` with **0** (it serves only the
+    /// runtime parameters `0x7000..=0x7020`): use
+    /// [`config::read_config_param`](crate::config::read_config_param) (type 9).
     pub fn read_config_register(
         &mut self,
         motor_id: u8,

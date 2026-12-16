@@ -19,7 +19,9 @@
 //! the flash save re-persists the current baud byte unchanged. See
 //! [`write_config_param`].
 
-use crate::firmware::{CONFIG_TABLE_BASE, CONFIG_TABLE_V12, ext_id, split_id};
+use crate::firmware::{
+    CONFIG_TABLE_BASE, CONFIG_TABLE_V12, ext_id, para_read_request, parse_para_read_reply, split_id,
+};
 use crate::proto::ConfigValue;
 use crate::transport::{CanTransport, TransportError, deadline_after};
 use std::time::{Duration, Instant};
@@ -27,7 +29,10 @@ use thiserror::Error;
 
 /// Communication type of a configuration write / its reply.
 const COMM_CONFIG_WRITE: u8 = 8;
-/// Communication type of a single-parameter read (used for read-back).
+/// Communication type of a single-parameter read. App 1.2.1.5 answers it only for the runtime
+/// parameters `0x7000..=0x7020`: for a `0x2xxx` register it replies with 0, so configuration
+/// registers are read with the vendor table read (type 9, [`read_config_param`]).
+#[cfg(test)]
 const COMM_READ_PARAM: u8 = 17;
 
 /// CAN_ID register (`0x200A`): changing it breaks communication — refused.
@@ -44,7 +49,7 @@ pub const INDEX_CAN_TIMEOUT: u16 = 0x200C;
 /// Default wait for the type-8 write/save reply. Generous: a `save=true`
 /// write erases and reprograms the parameter flash before replying.
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Default wait for the type-17 read-back reply.
+/// Default wait for the type-9 read-back reply.
 pub const DEFAULT_READBACK_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Why a [`write_config_param`] call failed.
@@ -72,6 +77,9 @@ pub enum ConfigError {
     /// No reply arrived within the timeout.
     #[error("timed out waiting for the motor's reply")]
     Timeout,
+    /// A type-9 reply whose kind byte is not the register's kind.
+    #[error("register {index:#06x} read: kind {got}, expected kind {expected}")]
+    UnexpectedKind { index: u16, expected: u8, got: u8 },
     /// The value read back differs from the value written.
     #[error("read-back mismatch: wrote {wrote:?}, read {read:?}")]
     VerifyMismatch { wrote: ConfigValue, read: ConfigValue },
@@ -174,8 +182,39 @@ fn config_value_of_kind(kind: u8, b: [u8; 4]) -> Option<ConfigValue> {
     })
 }
 
+/// Read a `0x2000..=0x2019` configuration register with the vendor table read
+/// (communication type 9), decoded by the register's kind.
+///
+/// Type 17 cannot be used: app 1.2.1.5 answers it for `0x2xxx` with 0 (it only
+/// serves the runtime parameters `0x7000..=0x7020`). The type-9 reply is a
+/// sequence of frames `[index LE][kind][chunk][4 bytes]`; the value is in
+/// chunk 0 (e.g. CAN_ID 64: `0a 20 00 00 40 01 fd 00`), the later chunks are
+/// ignored. One request; waits up to `timeout` ([`ConfigError::Timeout`]).
+pub fn read_config_param<T: CanTransport + ?Sized>(
+    transport: &mut T,
+    motor_id: u8,
+    host_id: u8,
+    index: u16,
+    timeout: Duration,
+) -> Result<ConfigValue, ConfigError> {
+    let kind = config_register_kind(index).ok_or(ConfigError::IndexOutOfRange(index))?;
+    let (id, data) = para_read_request(host_id, motor_id, index);
+    transport.send(id, &data)?;
+    let chunk = poll_until(transport, timeout, |rid, rdata| {
+        parse_para_read_reply(rid, &rdata, host_id, motor_id).filter(|c| c.index == index && c.aux == 0)
+    })?;
+    if chunk.kind != kind {
+        return Err(ConfigError::UnexpectedKind {
+            index,
+            expected: kind,
+            got: chunk.kind,
+        });
+    }
+    config_value_of_kind(kind, chunk.bytes).ok_or(ConfigError::IndexOutOfRange(index))
+}
+
 /// Write a `0x2xxx` configuration register over communication type 8, then
-/// read it back (type 17) to confirm. See [`write_config_param_timeout`]; this
+/// read it back (type 9, [`read_config_param`]) to confirm. See [`write_config_param_timeout`]; this
 /// uses [`DEFAULT_WRITE_TIMEOUT`] / [`DEFAULT_READBACK_TIMEOUT`].
 ///
 /// `save = true` persists the value to the motor's parameter flash (firmware
@@ -267,20 +306,8 @@ pub fn write_config_param_timeout<T: CanTransport>(
         });
     }
 
-    // 4. Read the value back (type 17) and verify it.
-    let read_id = ext_id(COMM_READ_PARAM, u16::from(host_id), motor_id);
-    let read_data = [index_bytes[0], index_bytes[1], 0, 0, 0, 0, 0, 0];
-    transport.send(read_id, &read_data)?;
-    let raw = poll_until(transport, readback_timeout, |rid, rdata| {
-        let (ty, area, target) = split_id(rid);
-        let reply_index = u16::from_le_bytes([rdata[0], rdata[1]]);
-        (ty == COMM_READ_PARAM
-            && target == host_id
-            && (area & 0xFF) as u8 == motor_id
-            && reply_index == index)
-            .then(|| [rdata[4], rdata[5], rdata[6], rdata[7]])
-    })?;
-    let read = config_value_of_kind(kind, raw).ok_or(ConfigError::IndexOutOfRange(index))?;
+    // 4. Read the value back (type 9: type 17 answers 0 for 0x2xxx) and verify it.
+    let read = read_config_param(transport, motor_id, host_id, index, readback_timeout)?;
     if read != value {
         return Err(ConfigError::VerifyMismatch { wrote: value, read });
     }
@@ -288,7 +315,7 @@ pub fn write_config_param_timeout<T: CanTransport>(
 }
 
 /// Receive frames until `pick` returns a value or the timeout expires.
-fn poll_until<T: CanTransport, R>(
+fn poll_until<T: CanTransport + ?Sized, R>(
     transport: &mut T,
     timeout: Duration,
     mut pick: impl FnMut(u32, [u8; 8]) -> Option<R>,
@@ -337,6 +364,28 @@ mod tests {
         (id, [i[0], i[1], 0, 0, bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
+    /// Answer reads of `index` like app 1.2.1.5 does: type 17 (runtime parameters only) with 0,
+    /// type 9 with the 4-frame table read (chunk 0 holds the value; chunks 1-3 other bytes).
+    fn answer_reads(mock: &MockTransport, index: u16, bytes: [u8; 4]) {
+        mock.reply_on_send(
+            ext_id(COMM_READ_PARAM, u16::from(HOST), MOTOR),
+            [read_reply(index, [0; 4])],
+        );
+        mock.reply_on_send(ext_id(9, u16::from(HOST), MOTOR), type9_reply(index, bytes));
+    }
+
+    /// The type-9 frames for `index` (kind from the table), chunk 0 carrying `bytes`.
+    fn type9_reply(index: u16, bytes: [u8; 4]) -> Vec<(u32, [u8; 8])> {
+        let id = ext_id(9, u16::from(MOTOR), HOST);
+        let i = index.to_le_bytes();
+        let kind = config_register_kind(index).unwrap();
+        let mut v = vec![(id, [i[0], i[1], kind, 0, bytes[0], bytes[1], bytes[2], bytes[3]])];
+        for c in 1..4u8 {
+            v.push((id, [i[0], i[1], kind, c, 0xA5, 0x5A, c, 0xFD]));
+        }
+        v
+    }
+
     fn write_id(mode: u8) -> u32 {
         ext_id(COMM_CONFIG_WRITE, u16::from(HOST) | (u16::from(mode) << 8), MOTOR)
     }
@@ -355,10 +404,7 @@ mod tests {
     fn write_without_save_builds_the_mode0_type8_frame() {
         let mock = setup();
         mock.reply_on_send(write_id(0), [write_reply(0, 0)]);
-        mock.reply_on_send(
-            ext_id(COMM_READ_PARAM, u16::from(HOST), MOTOR),
-            [read_reply(INDEX_CAN_TIMEOUT, 20000u32.to_le_bytes())],
-        );
+        answer_reads(&mock, INDEX_CAN_TIMEOUT, 20000u32.to_le_bytes());
         let got = call(&mock, INDEX_CAN_TIMEOUT, ConfigValue::U32(20000), false).unwrap();
         assert_eq!(got, ConfigValue::U32(20000));
         let sent = mock.sent();
@@ -372,16 +418,13 @@ mod tests {
     fn write_with_save_sets_mode_bit_1() {
         let mock = setup();
         mock.reply_on_send(write_id(1), [write_reply(0, 1)]);
-        mock.reply_on_send(
-            ext_id(COMM_READ_PARAM, u16::from(HOST), MOTOR),
-            [read_reply(INDEX_CAN_TIMEOUT, 20000u32.to_le_bytes())],
-        );
+        answer_reads(&mock, INDEX_CAN_TIMEOUT, 20000u32.to_le_bytes());
         let got = call(&mock, INDEX_CAN_TIMEOUT, ConfigValue::U32(20000), true).unwrap();
         assert_eq!(got, ConfigValue::U32(20000));
         let sent = mock.sent();
         assert_eq!((sent[0].0 >> 16) & 0x3, 1, "mode must be 1 (write+save)");
-        // the read-back request (type 17) is the second frame
-        assert_eq!(split_id(sent[1].0).0, COMM_READ_PARAM);
+        // the read-back request (type 9: type 17 answers 0 for 0x2xxx) is the second frame
+        assert_eq!(split_id(sent[1].0).0, 9);
         assert_eq!(sent[1].1[..2], [0x0C, 0x20]);
     }
 
@@ -393,10 +436,7 @@ mod tests {
             let mock = setup();
             let mode = u8::from(save);
             mock.reply_on_send(write_id(mode), [write_reply(0, mode)]);
-            mock.reply_on_send(
-                ext_id(COMM_READ_PARAM, u16::from(HOST), MOTOR),
-                [read_reply(INDEX_CAN_TIMEOUT, 1u32.to_le_bytes())],
-            );
+            answer_reads(&mock, INDEX_CAN_TIMEOUT, 1u32.to_le_bytes());
             call(&mock, INDEX_CAN_TIMEOUT, ConfigValue::U32(1), save).unwrap();
             for (id, _) in mock.sent() {
                 if split_id(id).0 == COMM_CONFIG_WRITE {
@@ -518,10 +558,7 @@ mod tests {
         let mock = setup();
         mock.reply_on_send(write_id(1), [write_reply(0, 1)]);
         // motor reports a different value than we wrote
-        mock.reply_on_send(
-            ext_id(COMM_READ_PARAM, u16::from(HOST), MOTOR),
-            [read_reply(INDEX_CAN_TIMEOUT, 999u32.to_le_bytes())],
-        );
+        answer_reads(&mock, INDEX_CAN_TIMEOUT, 999u32.to_le_bytes());
         let r = call(&mock, INDEX_CAN_TIMEOUT, ConfigValue::U32(20000), true);
         assert!(
             matches!(
@@ -583,12 +620,62 @@ mod tests {
             (id, [0u8; 8])
         };
         mock.reply_on_send(write_id(1), [other, write_reply(0, 1)]);
-        mock.reply_on_send(
-            ext_id(COMM_READ_PARAM, u16::from(HOST), MOTOR),
-            [read_reply(INDEX_CAN_TIMEOUT, 20000u32.to_le_bytes())],
-        );
+        answer_reads(&mock, INDEX_CAN_TIMEOUT, 20000u32.to_le_bytes());
         let got = call(&mock, INDEX_CAN_TIMEOUT, ConfigValue::U32(20000), true).unwrap();
         assert_eq!(got, ConfigValue::U32(20000));
+    }
+
+    // the real motor (app 1.2.1.5): type 17 of 0x200A answers 0, type 9 answers
+    // `0a 20 00 00 40 01 fd 00` = CAN_ID 64
+    #[test]
+    fn config_reads_use_type_9_and_decode_by_kind() {
+        let mock = setup();
+        answer_reads(&mock, INDEX_CAN_ID, [0x40, 0x01, 0xFD, 0x00]);
+        let mut bus = mock.clone();
+        assert_eq!(read_config_param(&mut bus, MOTOR, HOST, INDEX_CAN_ID, T).unwrap(), ConfigValue::U8(64));
+        assert_eq!(mock.sent(), vec![(ext_id(9, u16::from(HOST), MOTOR), [0x0A, 0x20, 0, 0, 0, 0, 0, 0])]);
+        answer_reads(&mock, INDEX_CAN_TIMEOUT, 20000u32.to_le_bytes());
+        assert_eq!(
+            read_config_param(&mut bus, MOTOR, HOST, INDEX_CAN_TIMEOUT, T).unwrap(),
+            ConfigValue::U32(20000)
+        );
+        answer_reads(&mock, 0x200F, 7.75f32.to_le_bytes());
+        assert_eq!(read_config_param(&mut bus, MOTOR, HOST, 0x200F, T).unwrap(), ConfigValue::F32(7.75));
+        let b = (-5i16).to_le_bytes();
+        answer_reads(&mock, 0x200D, [b[0], b[1], 0, 0]);
+        assert_eq!(read_config_param(&mut bus, MOTOR, HOST, 0x200D, T).unwrap(), ConfigValue::I16(-5));
+    }
+
+    #[test]
+    fn config_read_skips_later_chunks_other_indexes_and_motors() {
+        let mock = setup();
+        let mut frames = type9_reply(INDEX_CAN_TIMEOUT, [1, 0, 0, 0]);
+        frames.remove(0); // stale chunks 1-3 of another read
+        let other = ext_id(9, 0x40, HOST);
+        frames.push((other, [0x0A, 0x20, 0, 0, 9, 0, 0, 0]));
+        frames.extend(type9_reply(INDEX_CAN_ID, [0x40, 1, 0xFD, 0]));
+        mock.reply_on_send(ext_id(9, u16::from(HOST), MOTOR), frames);
+        let mut bus = mock.clone();
+        assert_eq!(read_config_param(&mut bus, MOTOR, HOST, INDEX_CAN_ID, T).unwrap(), ConfigValue::U8(64));
+    }
+
+    #[test]
+    fn config_read_errors() {
+        let mock = setup();
+        let mut bus = mock.clone();
+        assert!(matches!(
+            read_config_param(&mut bus, MOTOR, HOST, 0x7005, T),
+            Err(ConfigError::IndexOutOfRange(0x7005))
+        ));
+        assert!(mock.sent().is_empty());
+        assert!(matches!(read_config_param(&mut bus, MOTOR, HOST, INDEX_CAN_ID, T), Err(ConfigError::Timeout)));
+        let id = ext_id(9, u16::from(MOTOR), HOST);
+        mock.reply_on_send(ext_id(9, u16::from(HOST), MOTOR), [(id, [0x0A, 0x20, 4, 0, 64, 0, 0, 0])]);
+        let r = read_config_param(&mut bus, MOTOR, HOST, INDEX_CAN_ID, T);
+        assert!(
+            matches!(r, Err(ConfigError::UnexpectedKind { index: INDEX_CAN_ID, expected: 0, got: 4 })),
+            "{r:?}"
+        );
     }
 
     #[test]
